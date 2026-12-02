@@ -5,7 +5,7 @@ use gpui::{
 use lyrics_core::job::PipelineStage;
 use lyrics_core::lyrics::{phoneme_for_syllable, split_syllables, AlignedSyllable};
 use lyrics_core::model::ModelPackage;
-use lyrics_core::pipeline::{singing_metadata, RhythmDensity};
+use lyrics_core::pipeline::{enhanced_lrc, singing_metadata, standard_lrc, RhythmDensity};
 use lyrics_model_hub::api::HuggingFaceClient;
 use lyrics_model_hub::catalog::curated_model_catalog;
 use lyrics_model_hub::discovery::search_model_packages;
@@ -380,6 +380,51 @@ impl LyricsGeneratorApp {
         cx.notify();
     }
 
+
+    fn cancel_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = &self.active_download {
+            handle.cancel();
+            self.download_message = "Cancelling download".to_string();
+            cx.notify();
+        }
+    }
+
+    fn export_edited_lyrics(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = &self.project else {
+            return;
+        };
+        let Some(generated) = &project.generated else {
+            self.status_message = "No generated lyrics to export".to_string();
+            cx.notify();
+            return;
+        };
+        let result = (|| -> anyhow::Result<()> {
+            std::fs::create_dir_all(&project.output_directory)?;
+            std::fs::write(
+                project.output_directory.join("lyrics.json"),
+                serde_json::to_string_pretty(generated)?,
+            )?;
+            std::fs::write(
+                project.output_directory.join("lyrics.lrc"),
+                standard_lrc(&generated.lyrics),
+            )?;
+            std::fs::write(
+                project.output_directory.join("lyrics.enhanced.lrc"),
+                enhanced_lrc(&generated.lyrics),
+            )?;
+            std::fs::write(
+                project.output_directory.join("singing-metadata.json"),
+                serde_json::to_string_pretty(&generated.singing_metadata)?,
+            )?;
+            Ok(())
+        })();
+        self.status_message = match result {
+            Ok(()) => "Edited lyrics exported".to_string(),
+            Err(error) => error.to_string(),
+        };
+        cx.notify();
+    }
+
     fn open_output_directory(&mut self, _cx: &mut Context<Self>) {
         if let Some(project) = &self.project {
             open_directory(&project.output_directory);
@@ -498,7 +543,13 @@ impl LyricsGeneratorApp {
             )
             .child(label("Selected line"))
             .child(self.lyric_edit_input.clone())
-            .child(button_with_handler("Apply line edit", cx.listener(|this, _, _, cx| this.apply_line_edit(cx))))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(button_with_handler("Apply line edit", cx.listener(|this, _, _, cx| this.apply_line_edit(cx))))
+                    .child(button_with_handler("Export edited lyrics", cx.listener(|this, _, _, cx| this.export_edited_lyrics(cx)))),
+            )
             .into_any_element()
     }
 
@@ -573,6 +624,12 @@ impl LyricsGeneratorApp {
             .child(label("Curated compatible packages"))
             .child(list)
             .child(label(self.download_message.clone()))
+            .when(self.active_download.is_some(), |this| {
+                this.child(button_with_handler(
+                    self.text("cancel"),
+                    cx.listener(|this, _, _, cx| this.cancel_download(cx)),
+                ))
+            })
             .into_any_element()
     }
 
