@@ -8,7 +8,7 @@ Cross-platform GPUI desktop application that imports an instrumental song, analy
 cargo run -p lyrics-generator
 ```
 
-The first implementation is local-first and works offline without model downloads. Hugging Face packages can be inspected and downloaded from the Models tab for external runtime integrations. Downloaded files are stored under `~/.cache/lyrics-generator-models`; generated artifacts default to `~/lyrics-generator-output`.
+The application is local-first and works offline without model downloads through its deterministic generator and fallback vocal renderer. Hugging Face packages can be searched, inspected, downloaded, and selected from the Models tab. A compatible downloaded GGUF lyric model is used when `llama-cli` is available; set `LYRICS_LLAMA_CLI` if the executable is not on `PATH`. Downloaded files are stored under `~/.cache/lyrics-generator-models`; generated artifacts default to `~/lyrics-generator-output`.
 
 ## Architecture
 
