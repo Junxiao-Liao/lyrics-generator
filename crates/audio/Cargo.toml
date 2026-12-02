@@ -9,7 +9,7 @@ rust-version.workspace = true
 anyhow.workspace = true
 lyrics_core = { path = "../core" }
 serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
 hound = "3.5"
 symphonia = { version = "0.5", features = ["all"] }
+rustfft = "6.2"
+num-complex = "0.4"
