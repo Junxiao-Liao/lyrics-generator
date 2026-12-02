@@ -369,6 +369,7 @@ pub fn generate_aligned_lyrics(
             let syllable_texts = split_syllables(&fitted_text, &preferences.language);
             let syllables = syllable_texts
                 .iter()
+                .take(slot_count)
                 .enumerate()
                 .map(|(syllable_index, text)| {
                     let slot = &draft.slots[syllable_index];

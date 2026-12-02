@@ -5,7 +5,7 @@ use gpui::{
 use lyrics_core::job::PipelineStage;
 use lyrics_core::lyrics::{phoneme_for_syllable, split_syllables, AlignedSyllable};
 use lyrics_core::model::ModelPackage;
-use lyrics_core::pipeline::RhythmDensity;
+use lyrics_core::pipeline::{singing_metadata, RhythmDensity};
 use lyrics_model_hub::api::HuggingFaceClient;
 use lyrics_model_hub::catalog::curated_model_catalog;
 use lyrics_model_hub::download::{DownloadHandle, DownloadManager, DownloadState};
@@ -269,6 +269,7 @@ impl LyricsGeneratorApp {
         line.text = new_text.trim().to_string();
         line.user_edited = true;
         retime_edited_line(line, &language);
+        generated.singing_metadata = singing_metadata(&generated.lyrics);
         self.status_message = "Line updated".to_string();
         cx.notify();
     }
