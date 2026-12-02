@@ -3195,6 +3195,7 @@ dependencies = [
  "lyrics_core",
  "serde",
  "serde_json",
+ "tempfile",
  "uuid",
 ]
 
