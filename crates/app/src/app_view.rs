@@ -4,7 +4,7 @@ use gpui::{
 };
 use lyrics_core::job::PipelineStage;
 use lyrics_core::lyrics::{phoneme_for_syllable, split_syllables, AlignedSyllable};
-use lyrics_core::model::ModelPackage;
+use lyrics_core::model::{ModelPackage, ModelRole, RuntimeFamily};
 use lyrics_core::pipeline::{enhanced_lrc, singing_metadata, standard_lrc, RhythmDensity};
 use lyrics_model_hub::api::HuggingFaceClient;
 use lyrics_model_hub::catalog::curated_model_catalog;
@@ -12,6 +12,7 @@ use lyrics_model_hub::discovery::search_model_packages;
 use lyrics_model_hub::download::{DownloadHandle, DownloadManager, DownloadState};
 use lyrics_project::localization::{translate, UiLanguage};
 use lyrics_project::project_file::{load_project, save_project, Project};
+use lyrics_runtime::external_llm::cached_model_file;
 use lyrics_runtime::jobs::{start_pipeline_job, JobEvent};
 use lyrics_runtime::orchestrator::PipelineOutput;
 use std::path::PathBuf;
@@ -381,6 +382,40 @@ impl LyricsGeneratorApp {
     }
 
 
+
+    fn select_lyric_model(&mut self, package: ModelPackage, cx: &mut Context<Self>) {
+        if package.contract.role != ModelRole::LyricGenerator
+            || !package
+                .contract
+                .runtime_families
+                .contains(&RuntimeFamily::LlamaCppGguf)
+        {
+            self.download_message = "Selected package is not a llama.cpp-compatible lyric generator".to_string();
+            cx.notify();
+            return;
+        }
+        let Some(file) = package
+            .files
+            .iter()
+            .find(|file| !file.path.to_lowercase().contains("mmproj"))
+        else {
+            self.download_message = "Package has no primary model file".to_string();
+            cx.notify();
+            return;
+        };
+        let path = cached_model_file(
+            &default_cache_root(),
+            &package.repository,
+            &package.revision,
+            &file.path,
+        );
+        if let Some(project) = self.project.as_mut() {
+            project.preferences.lyric_model_path = Some(path.clone());
+        }
+        self.download_message = format!("Lyric model selected: {}", path.display());
+        cx.notify();
+    }
+
     fn cancel_download(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = &self.active_download {
             handle.cancel();
@@ -557,6 +592,7 @@ impl LyricsGeneratorApp {
         let mut list = div().flex().flex_col().gap_3();
         for package in &self.catalog {
             let package_for_click = package.clone();
+            let package_for_select = package_for_click.clone();
             list = list.child(
                 div()
                     .flex()
@@ -578,12 +614,20 @@ impl LyricsGeneratorApp {
                         cx.listener(move |this, _, window, cx| {
                             this.start_download(package_for_click.clone(), window, cx)
                         }),
+                    ))
+                    .child(button_with_id(
+                        format!("select-{}", package.repository).into(),
+                        "Use for lyrics".into(),
+                        cx.listener(move |this, _, _, cx| {
+                            this.select_lyric_model(package_for_select.clone(), cx)
+                        }),
                     )),
             );
         }
         let mut results = div().flex().flex_col().gap_3();
         for package in self.search_results.clone() {
             let package_for_click = package.clone();
+            let package_for_select = package_for_click.clone();
             results = results.child(
                 div()
                     .flex()
@@ -605,6 +649,13 @@ impl LyricsGeneratorApp {
                         self.text("download").into(),
                         cx.listener(move |this, _, window, cx| {
                             this.start_download(package_for_click.clone(), window, cx)
+                        }),
+                    ))
+                    .child(button_with_id(
+                        format!("select-search-{}", package.repository).into(),
+                        "Use for lyrics".into(),
+                        cx.listener(move |this, _, _, cx| {
+                            this.select_lyric_model(package_for_select.clone(), cx)
                         }),
                     )),
             );

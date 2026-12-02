@@ -8,6 +8,7 @@ use crate::music::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RhythmDensity {
@@ -24,6 +25,8 @@ pub struct GenerationPreferences {
     pub vocal_range_low_midi: u8,
     pub vocal_range_high_midi: u8,
     pub seed: u64,
+    #[serde(default)]
+    pub lyric_model_path: Option<PathBuf>,
 }
 
 impl Default for GenerationPreferences {
@@ -35,6 +38,7 @@ impl Default for GenerationPreferences {
             vocal_range_low_midi: 55,
             vocal_range_high_midi: 76,
             seed: 7,
+            lyric_model_path: None,
         }
     }
 }
