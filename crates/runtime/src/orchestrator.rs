@@ -48,6 +48,7 @@ pub fn run_offline_pipeline_with_reporter(
     report(lyrics_core::job::PipelineStage::AnalyzeMusic, 0.2);
     let analysis = analyze_audio(&backing);
     report(lyrics_core::job::PipelineStage::PlanVocalScore, 0.42);
+    report(lyrics_core::job::PipelineStage::GenerateLyrics, 0.5);
     let generated = generate_song_package(&analysis, preferences);
     report(lyrics_core::job::PipelineStage::ValidateLyrics, 0.58);
     report(lyrics_core::job::PipelineStage::RenderSinging, 0.72);

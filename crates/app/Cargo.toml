@@ -18,3 +18,4 @@ uuid.workspace = true
 gpui = "0.2.2"
 libc.workspace = true
 rfd = "0.15"
+unicode-segmentation = "1.12"

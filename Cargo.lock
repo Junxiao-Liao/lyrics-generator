@@ -3134,6 +3134,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "unicode-segmentation",
  "uuid",
 ]
 
