@@ -49,8 +49,11 @@ pub fn save_project(path: &Path, project: &Project) -> Result<()> {
     project.updated_at = chrono::Utc::now();
     let temporary_path = path.with_extension("lyricproj.tmp");
     std::fs::write(&temporary_path, serde_json::to_vec_pretty(&project)?)?;
+    if cfg!(windows) && path.exists() {
+        std::fs::remove_file(path)?;
+    }
     std::fs::rename(&temporary_path, path)
-        .with_context(|| format!("failed to atomically replace {}", path.display()))?;
+        .with_context(|| format!("failed to replace {}", path.display()))?;
     Ok(())
 }
 
