@@ -17,7 +17,8 @@ fn main() {
             |_, cx| {
                 let theme_input = cx.new(|cx| text_input::TextInput::new(cx, "night light", "Theme"));
                 let lyric_edit_input = cx.new(|cx| text_input::TextInput::new(cx, "", "Select a lyric line"));
-                cx.new(|_| LyricsGeneratorApp::new(theme_input, lyric_edit_input))
+                let model_search_input = cx.new(|cx| text_input::TextInput::new(cx, "", "Search Hugging Face models"));
+                cx.new(|_| LyricsGeneratorApp::new(theme_input, lyric_edit_input, model_search_input))
             },
         )
         .unwrap();

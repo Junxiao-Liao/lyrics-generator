@@ -8,6 +8,7 @@ use lyrics_core::model::ModelPackage;
 use lyrics_core::pipeline::{singing_metadata, RhythmDensity};
 use lyrics_model_hub::api::HuggingFaceClient;
 use lyrics_model_hub::catalog::curated_model_catalog;
+use lyrics_model_hub::discovery::search_model_packages;
 use lyrics_model_hub::download::{DownloadHandle, DownloadManager, DownloadState};
 use lyrics_project::localization::{translate, UiLanguage};
 use lyrics_project::project_file::{load_project, save_project, Project};
@@ -32,6 +33,7 @@ pub struct LyricsGeneratorApp {
     active_tab: AppTab,
     theme_input: Entity<TextInput>,
     lyric_edit_input: Entity<TextInput>,
+    model_search_input: Entity<TextInput>,
     selected_line: Option<usize>,
     job_events: Option<Receiver<JobEvent>>,
     job_running: bool,
@@ -40,12 +42,16 @@ pub struct LyricsGeneratorApp {
     catalog: Vec<ModelPackage>,
     active_download: Option<DownloadHandle>,
     download_message: String,
+    search_results: Vec<ModelPackage>,
+    search_events: Option<Receiver<Result<Vec<ModelPackage>, String>>>,
+    search_running: bool,
 }
 
 impl LyricsGeneratorApp {
     pub fn new(
         theme_input: Entity<TextInput>,
         lyric_edit_input: Entity<TextInput>,
+        model_search_input: Entity<TextInput>,
     ) -> Self {
         Self {
             project: None,
@@ -55,6 +61,7 @@ impl LyricsGeneratorApp {
             active_tab: AppTab::Project,
             theme_input,
             lyric_edit_input,
+            model_search_input,
             selected_line: None,
             job_events: None,
             job_running: false,
@@ -63,6 +70,9 @@ impl LyricsGeneratorApp {
             catalog: curated_model_catalog(),
             active_download: None,
             download_message: String::new(),
+            search_results: Vec::new(),
+            search_events: None,
+            search_running: false,
         }
     }
 
@@ -274,6 +284,53 @@ impl LyricsGeneratorApp {
         cx.notify();
     }
 
+
+    fn start_model_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_running {
+            return;
+        }
+        let query = self.model_search_input.read(cx).content();
+        if query.trim().is_empty() {
+            self.download_message = "Enter a Hugging Face search query".to_string();
+            cx.notify();
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = HuggingFaceClient::new(None)
+                .and_then(|client| search_model_packages(&client, &query, 20))
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        self.search_events = Some(receiver);
+        self.search_running = true;
+        self.download_message = "Searching Hugging Face".to_string();
+        cx.on_next_frame(window, |this, window, cx| this.poll_model_search(window, cx));
+        cx.notify();
+    }
+
+    fn poll_model_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut result = None;
+        if let Some(receiver) = &self.search_events {
+            if let Ok(value) = receiver.try_recv() {
+                result = Some(value);
+            }
+        }
+        if let Some(result) = result {
+            self.search_running = false;
+            match result {
+                Ok(packages) => {
+                    self.download_message = format!("{} models found", packages.len());
+                    self.search_results = packages;
+                }
+                Err(error) => self.download_message = error,
+            }
+        } else if self.search_running {
+            cx.on_next_frame(window, |this, window, cx| this.poll_model_search(window, cx));
+        }
+        cx.notify();
+    }
+
     fn start_download(&mut self, package: ModelPackage, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_download.is_some() {
             self.download_message = "Another download is already running".to_string();
@@ -473,12 +530,47 @@ impl LyricsGeneratorApp {
                     )),
             );
         }
+        let mut results = div().flex().flex_col().gap_3();
+        for package in self.search_results.clone() {
+            let package_for_click = package.clone();
+            results = results.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0x20313d))
+                    .child(label(format!("search result: {}", package.repository)))
+                    .child(label(format!(
+                        "role {:?} · runtime {:?} · {} files · license {}",
+                        package.contract.role,
+                        package.contract.runtime_families,
+                        package.files.len(),
+                        package.license.identifier
+                    )))
+                    .child(button_with_id(
+                        format!("download-search-{}", package.repository).into(),
+                        self.text("download").into(),
+                        cx.listener(move |this, _, window, cx| {
+                            this.start_download(package_for_click.clone(), window, cx)
+                        }),
+                    )),
+            );
+        }
         div()
             .flex()
             .flex_col()
             .gap_3()
             .child(section_title(self.text("models")))
-            .child(label("Compatible Hugging Face packages"))
+            .child(label("Search Hugging Face"))
+            .child(self.model_search_input.clone())
+            .child(button_with_handler(
+                "Search models",
+                cx.listener(|this, _, window, cx| this.start_model_search(window, cx)),
+            ))
+            .child(results)
+            .child(label("Curated compatible packages"))
             .child(list)
             .child(label(self.download_message.clone()))
             .into_any_element()
