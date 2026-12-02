@@ -89,6 +89,7 @@ impl HuggingFaceClient {
         let response = self
             .client
             .get(url)
+            .query(&[("files_metadata", "true")])
             .send()
             .with_context(|| format!("failed to fetch model metadata for {}", repository))?
             .error_for_status()
