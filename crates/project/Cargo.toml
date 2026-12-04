@@ -12,3 +12,4 @@ lyrics_core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "linux-native"] }

@@ -1,175 +1,441 @@
-use crate::text_input::TextInput;
+use crate::text_input::{TextInput, TextInputEvent};
+use crate::theme::Theme;
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, App, ClickEvent, Context, Entity, Render, Window,
+    actions, div, prelude::*, ClipboardItem, Context, Entity, ExternalPaths, Focusable,
+    Render, Window,
 };
 use lyrics_core::job::PipelineStage;
-use lyrics_core::lyrics::{phoneme_for_syllable, split_syllables, AlignedSyllable};
+use lyrics_core::lyrics::{
+    phoneme_for_syllable, split_syllables, syllable_count, AlignedSyllable, LyricLanguage,
+};
 use lyrics_core::model::{CloudApiModelConfig, ModelPackage, ModelRole, RuntimeFamily};
-use lyrics_core::pipeline::{enhanced_lrc, singing_metadata, standard_lrc, RhythmDensity};
+use lyrics_core::pipeline::{singing_metadata, RhythmDensity};
 use lyrics_model_hub::api::HuggingFaceClient;
 use lyrics_model_hub::catalog::curated_model_catalog;
 use lyrics_model_hub::discovery::{search_cloud_model_packages, search_model_packages};
-use lyrics_model_hub::download::{DownloadHandle, DownloadManager, DownloadState};
+use lyrics_model_hub::download::{DownloadHandle, DownloadManager, DownloadSnapshot, DownloadState};
 use lyrics_project::localization::{translate, UiLanguage};
 use lyrics_project::project_file::{load_project, save_project, Project};
+use lyrics_project::secret_store::{
+    cloud_key_account, delete_cloud_api_key, load_cloud_api_key, store_cloud_api_key,
+};
+use lyrics_project::settings::{
+    effective_models_directory, load_settings, load_state, save_settings, save_state,
+    with_recent_project, AppSettings, AppState, BackendPreference, CloudProviderPreset,
+    FontScalePreference, LyricEngineMode, ThemePreference,
+};
+use lyrics_project::paths::{
+    clear_directory_contents, legacy_models_directory_needs_migration, move_directory_contents,
+    open_in_file_manager, AppPaths,
+};
+use lyrics_runtime::cloud_llm::test_cloud_api_connection;
 use lyrics_runtime::external_llm::cached_model_file;
-use lyrics_runtime::jobs::{start_pipeline_job, JobEvent};
-use lyrics_runtime::orchestrator::PipelineOutput;
+use lyrics_runtime::jobs::{start_pipeline_job_with_options, start_rerender_job, JobEvent};
+use lyrics_runtime::orchestrator::{PipelineOutput, RuntimeExecutionOptions};
+use rfd::{MessageButtons, MessageDialogResult};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
+use std::time::Instant;
+
+actions!(
+    lyrics_generator_app,
+    [
+        ShowStudio,
+        ShowModels,
+        ShowSettings,
+        ImportAudio,
+        OpenProject,
+        SaveProject,
+        GenerateSong,
+        UndoProjectChange,
+        RedoProjectChange,
+        MoveFocusNext,
+        MoveFocusPrevious,
+    ]
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AppTab {
-    Project,
-    Lyrics,
+pub(crate) enum AppView {
+    Studio,
     Models,
-    Render,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CloudProviderPreset {
-    Custom,
-    HuggingFace,
-    OpenAi,
-    OpenRouter,
-    Groq,
-    Together,
-    DeepSeek,
+pub(crate) enum ModelsSection {
+    LocalModels,
+    CloudApi,
 }
 
-impl CloudProviderPreset {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Custom => "Custom",
-            Self::HuggingFace => "Hugging Face",
-            Self::OpenAi => "OpenAI",
-            Self::OpenRouter => "OpenRouter",
-            Self::Groq => "Groq",
-            Self::Together => "Together",
-            Self::DeepSeek => "DeepSeek",
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JobKind {
+    Generate,
+    Rerender,
+}
 
-    fn default_base_url(self) -> &'static str {
-        match self {
-            Self::Custom => "",
-            Self::HuggingFace => "https://router.huggingface.co/v1",
-            Self::OpenAi => "https://api.openai.com/v1",
-            Self::OpenRouter => "https://openrouter.ai/api/v1",
-            Self::Groq => "https://api.groq.com/openai/v1",
-            Self::Together => "https://api.together.xyz/v1",
-            Self::DeepSeek => "https://api.deepseek.com/v1",
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToastKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
 
-    fn next(self) -> Self {
-        match self {
-            Self::Custom => Self::HuggingFace,
-            Self::HuggingFace => Self::OpenAi,
-            Self::OpenAi => Self::OpenRouter,
-            Self::OpenRouter => Self::Groq,
-            Self::Groq => Self::Together,
-            Self::Together => Self::DeepSeek,
-            Self::DeepSeek => Self::Custom,
-        }
-    }
+#[derive(Clone, Debug)]
+pub(crate) struct Toast {
+    pub _id: u64,
+    pub kind: ToastKind,
+    pub message: String,
+    pub created_at: Instant,
 }
 
 pub struct LyricsGeneratorApp {
-    project: Option<Project>,
-    project_path: Option<PathBuf>,
-    output: Option<PipelineOutput>,
-    ui_language: UiLanguage,
-    active_tab: AppTab,
-    theme_input: Entity<TextInput>,
-    lyric_edit_input: Entity<TextInput>,
-    model_search_input: Entity<TextInput>,
-    cloud_endpoint_input: Entity<TextInput>,
-    cloud_model_input: Entity<TextInput>,
-    cloud_api_key_input: Entity<TextInput>,
-    cloud_provider_preset: CloudProviderPreset,
-    selected_line: Option<usize>,
-    job_events: Option<Receiver<JobEvent>>,
-    job_running: bool,
-    progress: f32,
-    status_message: String,
-    catalog: Vec<ModelPackage>,
-    active_download: Option<DownloadHandle>,
-    download_message: String,
-    search_results: Vec<ModelPackage>,
-    search_events: Option<Receiver<Result<Vec<ModelPackage>, String>>>,
-    search_running: bool,
+    pub(crate) paths: AppPaths,
+    pub(crate) settings: AppSettings,
+    pub(crate) app_state: AppState,
+    pub(crate) project: Option<Project>,
+    pub(crate) project_path: Option<PathBuf>,
+    pub(crate) output: Option<PipelineOutput>,
+    pub(crate) active_view: AppView,
+    pub(crate) models_section: ModelsSection,
+    pub(crate) theme_input: Entity<TextInput>,
+    pub(crate) lyric_edit_input: Entity<TextInput>,
+    pub(crate) model_search_input: Entity<TextInput>,
+    pub(crate) cloud_endpoint_input: Entity<TextInput>,
+    pub(crate) cloud_model_input: Entity<TextInput>,
+    pub(crate) cloud_api_key_input: Entity<TextInput>,
+    pub(crate) cloud_model_search_input: Entity<TextInput>,
+    pub(crate) selected_line: Option<usize>,
+    pub(crate) editing_original_text: Option<String>,
+    pub(crate) job_events: Option<Receiver<JobEvent>>,
+    pub(crate) job_running: bool,
+    pub(crate) job_kind: Option<JobKind>,
+    pub(crate) job_stage: Option<PipelineStage>,
+    pub(crate) progress: f32,
+    pub(crate) activity_popover_open: bool,
+    pub(crate) project_menu_open: bool,
+    pub(crate) catalog: Vec<ModelPackage>,
+    pub(crate) active_download: Option<DownloadHandle>,
+    pub(crate) active_download_package: Option<ModelPackage>,
+    pub(crate) download_snapshot: Option<DownloadSnapshot>,
+    pub(crate) local_search_results: Vec<ModelPackage>,
+    pub(crate) cloud_search_results: Vec<ModelPackage>,
+    pub(crate) search_events: Option<Receiver<Result<Vec<ModelPackage>, String>>>,
+    pub(crate) search_cloud_only: bool,
+    pub(crate) search_running: bool,
+    pub(crate) cloud_test_events: Option<Receiver<Result<(), String>>>,
+    pub(crate) cloud_test_running: bool,
+    pub(crate) export_drawer_open: bool,
+    pub(crate) project_dirty: bool,
+    pub(crate) undo_stack: Vec<Project>,
+    pub(crate) redo_stack: Vec<Project>,
+    pub(crate) toasts: Vec<Toast>,
+    pub(crate) next_toast_id: u64,
+    pub(crate) legacy_models_directory: Option<PathBuf>,
 }
 
 impl LyricsGeneratorApp {
     pub fn new(
+        cx: &mut Context<Self>,
         theme_input: Entity<TextInput>,
         lyric_edit_input: Entity<TextInput>,
         model_search_input: Entity<TextInput>,
         cloud_endpoint_input: Entity<TextInput>,
         cloud_model_input: Entity<TextInput>,
         cloud_api_key_input: Entity<TextInput>,
+        cloud_model_search_input: Entity<TextInput>,
     ) -> Self {
+        let paths = AppPaths::resolve().expect("application storage paths resolve");
+        if let Err(error) = paths.ensure_directories() {
+            eprintln!("failed to prepare application directories: {error}");
+        }
+        let settings = load_settings(&paths);
+        let app_state = load_state(&paths);
+        let legacy_models_directory = legacy_models_directory_needs_migration(&paths);
+        let initial_theme = if matches!(settings.ui.theme, ThemePreference::Light) {
+            Theme::light()
+        } else {
+            Theme::dark()
+        };
+        let font_scale = settings.ui.font_scale.multiplier();
+        for input in [
+            &theme_input,
+            &lyric_edit_input,
+            &model_search_input,
+            &cloud_endpoint_input,
+            &cloud_model_input,
+            &cloud_api_key_input,
+            &cloud_model_search_input,
+        ] {
+            input.update(cx, |input, _cx| {
+                input.set_theme(initial_theme);
+                input.set_font_scale(font_scale);
+            });
+        }
+        cloud_endpoint_input.update(cx, |input, _cx| {
+            input.set_content(&settings.lyric_engine.cloud.base_url)
+        });
+        cloud_model_input.update(cx, |input, _cx| {
+            input.set_content(&settings.lyric_engine.cloud.model)
+        });
+        if settings.lyric_engine.cloud.store_key_in_keychain {
+            let account = cloud_key_account(
+                &settings.lyric_engine.cloud.base_url,
+                &settings.lyric_engine.cloud.model,
+            );
+            if let Ok(Some(secret)) = load_cloud_api_key(&account) {
+                cloud_api_key_input.update(cx, |input, _cx| input.set_content(&secret));
+            }
+        }
+        cx.subscribe(
+            &lyric_edit_input,
+            |this, _input, event, cx| match event {
+                TextInputEvent::Submitted => this.commit_line_edit(cx),
+                TextInputEvent::Cancelled => this.cancel_line_edit(cx),
+                TextInputEvent::Edited => {}
+            },
+        )
+        .detach();
         Self {
+            legacy_models_directory,
+            paths,
+            settings,
+            app_state,
             project: None,
             project_path: None,
             output: None,
-            ui_language: UiLanguage::English,
-            active_tab: AppTab::Project,
+            active_view: AppView::Studio,
+            models_section: ModelsSection::LocalModels,
             theme_input,
             lyric_edit_input,
             model_search_input,
             cloud_endpoint_input,
             cloud_model_input,
             cloud_api_key_input,
-            cloud_provider_preset: CloudProviderPreset::HuggingFace,
+            cloud_model_search_input,
             selected_line: None,
+            editing_original_text: None,
             job_events: None,
             job_running: false,
+            job_kind: None,
+            job_stage: None,
             progress: 0.0,
-            status_message: "Ready".to_string(),
+            activity_popover_open: false,
+            project_menu_open: false,
             catalog: curated_model_catalog(),
             active_download: None,
-            download_message: String::new(),
-            search_results: Vec::new(),
+            active_download_package: None,
+            download_snapshot: None,
+            local_search_results: Vec::new(),
+            cloud_search_results: Vec::new(),
             search_events: None,
+            search_cloud_only: false,
             search_running: false,
+            cloud_test_events: None,
+            cloud_test_running: false,
+            export_drawer_open: false,
+            project_dirty: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            toasts: Vec::new(),
+            next_toast_id: 1,
         }
     }
 
-    fn text(&self, key: &str) -> &'static str {
-        translate(key, self.ui_language)
+    pub(crate) fn text(&self, key: &str) -> &'static str {
+        translate(key, self.settings.ui.language)
     }
 
-    fn import_audio(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn theme(&self, window: &Window) -> Theme {
+        Theme::resolve(self.settings.ui.theme, window.appearance())
+    }
+
+    pub(crate) fn toast(&mut self, kind: ToastKind, message: impl Into<String>, cx: &mut Context<Self>) {
+        let id = self.next_toast_id;
+        self.next_toast_id += 1;
+        self.toasts.push(Toast {
+            _id: id,
+            kind,
+            message: message.into(),
+            created_at: Instant::now(),
+        });
+        self.toasts.truncate(5);
+        cx.notify();
+    }
+
+    pub(crate) fn persist_settings(&mut self, cx: &mut Context<Self>) {
+        match save_settings(&self.paths, &self.settings) {
+            Ok(()) => cx.notify(),
+            Err(error) => self.toast(ToastKind::Error, error.to_string(), cx),
+        }
+    }
+
+    pub(crate) fn persist_state(&mut self, cx: &mut Context<Self>) {
+        match save_state(&self.paths, &self.app_state) {
+            Ok(()) => cx.notify(),
+            Err(error) => self.toast(ToastKind::Error, error.to_string(), cx),
+        }
+    }
+
+    pub(crate) fn apply_input_appearance(&mut self, cx: &mut Context<Self>) {
+        let theme = if matches!(self.settings.ui.theme, ThemePreference::Light) {
+            Theme::light()
+        } else {
+            Theme::dark()
+        };
+        let font_scale = self.settings.ui.font_scale.multiplier();
+        for input in [
+            &self.theme_input,
+            &self.lyric_edit_input,
+            &self.model_search_input,
+            &self.cloud_endpoint_input,
+            &self.cloud_model_input,
+            &self.cloud_api_key_input,
+            &self.cloud_model_search_input,
+        ] {
+            input.update(cx, |input, _cx| {
+                input.set_theme(theme);
+                input.set_font_scale(font_scale);
+            });
+        }
+    }
+
+    pub(crate) fn confirm_discarding_unsaved_changes(&self) -> bool {
+        if !self.project_dirty {
+            return true;
+        }
+        matches!(
+            rfd::MessageDialog::new()
+                .set_title("Unsaved project changes")
+                .set_description("The current project has unsaved lyric or creative-brief changes. Replace it anyway?")
+                .set_buttons(MessageButtons::YesNo)
+                .show(),
+            MessageDialogResult::Yes
+        )
+    }
+
+    pub fn confirm_close(&mut self) -> bool {
+        self.confirm_discarding_unsaved_changes()
+    }
+
+    pub(crate) fn import_audio(&mut self, cx: &mut Context<Self>) {
+        if !self.confirm_discarding_unsaved_changes() {
+            return;
+        }
         let audio_path = rfd::FileDialog::new()
             .add_filter("Audio", &["wav", "flac", "mp3", "ogg", "opus", "aiff", "m4a", "aac"])
             .pick_file();
         if let Some(audio_path) = audio_path {
-            let name = audio_path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("untitled-song")
-                .to_string();
-            let output_directory = default_output_root().join(&name);
-            self.project = Some(Project::new(name, audio_path, output_directory));
-            self.output = None;
-            self.status_message = self.text("status-idle").to_string();
-            cx.notify();
+            self.create_project_from_audio(audio_path, cx);
         }
     }
 
-    fn choose_output_directory(&mut self, cx: &mut Context<Self>) {
-        if let (Some(project), Some(directory)) = (
-            self.project.as_mut(),
-            rfd::FileDialog::new().pick_folder(),
-        ) {
-            project.output_directory = directory;
-            cx.notify();
+    pub(crate) fn import_dropped_audio(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        if !self.confirm_discarding_unsaved_changes() {
+            return;
+        }
+        let supported = ["wav", "flac", "mp3", "ogg", "opus", "aiff", "m4a", "aac"];
+        if let Some(path) = paths.paths().iter().find(|path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .map(|extension| supported.contains(&extension.to_ascii_lowercase().as_str()))
+                .unwrap_or(false)
+        }) {
+            self.create_project_from_audio(path.clone(), cx);
+        } else {
+            self.toast(ToastKind::Warning, self.text("drop-audio-supported"), cx);
         }
     }
 
-    fn save_current_project(&mut self, cx: &mut Context<Self>) {
+    fn create_project_from_audio(&mut self, audio_path: PathBuf, cx: &mut Context<Self>) {
+        let name = audio_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("untitled-song")
+            .to_string();
+        let project_id = uuid::Uuid::new_v4();
+        let mut project = Project::new(
+            name,
+            audio_path,
+            self.paths.working_render_directory(project_id),
+        );
+        project.id = project_id;
+        if let Some(path) = self.app_state.active_local_model_path.clone() {
+            project.preferences.lyric_model_path = Some(path);
+        }
+        project.preferences.theme = self.theme_input.read(cx).content();
+        self.project = Some(project);
+        self.project_path = None;
+        self.output = None;
+        self.selected_line = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.project_dirty = true;
+        self.export_drawer_open = false;
+        self.toast(ToastKind::Success, self.text("audio-imported"), cx);
+    }
+
+    pub(crate) fn open_project_dialog(&mut self, cx: &mut Context<Self>) {
+        if !self.confirm_discarding_unsaved_changes() {
+            return;
+        }
+        let path = rfd::FileDialog::new()
+            .add_filter("Lyrics project", &["lyricproj"])
+            .pick_file();
+        if let Some(path) = path {
+            self.open_project_path(path, cx);
+        }
+    }
+
+    pub(crate) fn open_project_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match load_project(&path) {
+            Ok(project) => {
+                if let Some(config) = project.preferences.cloud_lyric_model.clone() {
+                    self.adopt_project_cloud_settings(config, cx);
+                }
+                if project.preferences.lyric_model_path.is_some() {
+                    self.app_state.active_local_model_path = project.preferences.lyric_model_path.clone();
+                }
+                self.project = Some(project);
+                self.project_path = Some(path.clone());
+                self.output = None;
+                self.selected_line = None;
+                self.undo_stack.clear();
+                self.redo_stack.clear();
+                self.project_dirty = false;
+                self.app_state = with_recent_project(self.app_state.clone(), path);
+                self.persist_state(cx);
+                self.toast(ToastKind::Success, self.text("project-loaded"), cx);
+                cx.notify();
+            }
+            Err(error) => self.toast(ToastKind::Error, error.to_string(), cx),
+        }
+    }
+
+    fn adopt_project_cloud_settings(&mut self, config: CloudApiModelConfig, cx: &mut Context<Self>) {
+        self.settings.lyric_engine.cloud.enabled = config.enabled;
+        self.settings.lyric_engine.cloud.base_url = config.base_url.clone();
+        self.settings.lyric_engine.cloud.model = config.model.clone();
+        self.settings.lyric_engine.cloud.timeout_seconds = config.timeout_seconds;
+        self.settings.lyric_engine.cloud.provider_preset = infer_cloud_provider_preset(&config.base_url);
+        self.settings.lyric_engine.mode = if config.enabled {
+            LyricEngineMode::Cloud
+        } else {
+            LyricEngineMode::Local
+        };
+        self.cloud_endpoint_input.update(cx, |input, _cx| input.set_content(&config.base_url));
+        self.cloud_model_input.update(cx, |input, _cx| input.set_content(&config.model));
+    }
+
+    pub(crate) fn save_current_project(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.project_path.clone() {
+            self.save_project_to_path(path, cx);
+        } else {
+            self.save_project_as(cx);
+        }
+    }
+
+    pub(crate) fn save_project_as(&mut self, cx: &mut Context<Self>) {
         let Some(project) = self.project.clone() else {
             return;
         };
@@ -177,162 +443,262 @@ impl LyricsGeneratorApp {
             .set_file_name(format!("{}.lyricproj", project.name))
             .save_file();
         if let Some(path) = path {
-            match save_project(&path, &project) {
-                Ok(()) => {
-                    self.project_path = Some(path);
-                    self.status_message = "Project saved".to_string();
-                }
-                Err(error) => self.status_message = error.to_string(),
+            self.save_project_to_path(path, cx);
+        }
+    }
+
+    fn save_project_to_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(mut project) = self.project.clone() else {
+            return;
+        };
+        project.preferences.theme = self.theme_input.read(cx).content();
+        match save_project(&path, &project) {
+            Ok(()) => {
+                self.project = Some(project);
+                self.project_path = Some(path.clone());
+                self.project_dirty = false;
+                self.app_state = with_recent_project(self.app_state.clone(), path);
+                self.persist_state(cx);
+                self.toast(ToastKind::Success, self.text("project-saved"), cx);
             }
-            cx.notify();
+            Err(error) => self.toast(ToastKind::Error, error.to_string(), cx),
         }
     }
 
-    fn load_project_file(&mut self, cx: &mut Context<Self>) {
-        let path = rfd::FileDialog::new()
-            .add_filter("Lyrics project", &["lyricproj"])
-            .pick_file();
-        if let Some(path) = path {
-            match load_project(&path) {
-                Ok(project) => {
-                    let cloud_config = project.preferences.cloud_lyric_model.clone();
-                    if let Some(generated) = &project.generated {
-                        self.output = None;
-                        self.selected_line = None;
-                        self.status_message = format!("Loaded {} lyric lines", generated.lyrics.lines.len());
-                    } else {
-                        self.status_message = "Project loaded".to_string();
-                    }
-                    self.project = Some(project);
-                    self.project_path = Some(path);
-                    self.populate_cloud_inputs(cloud_config, cx);
-                }
-                Err(error) => self.status_message = error.to_string(),
-            }
-            cx.notify();
+    pub(crate) fn push_undo_snapshot(&mut self) {
+        if let Some(project) = self.project.clone() {
+            self.undo_stack.push(project);
+            self.undo_stack.truncate(100);
+            self.redo_stack.clear();
         }
     }
 
-    fn populate_cloud_inputs(
-        &mut self,
-        config: Option<CloudApiModelConfig>,
-        cx: &mut Context<Self>,
-    ) {
-        let endpoint = config
-            .as_ref()
-            .map(|config| config.base_url.clone())
-            .unwrap_or_default();
-        let model = config
-            .as_ref()
-            .map(|config| config.model.clone())
-            .unwrap_or_default();
-        self.cloud_provider_preset = infer_cloud_provider_preset(&endpoint);
-        self.cloud_endpoint_input
-            .update(cx, |input, _cx| input.set_content(&endpoint));
-        self.cloud_model_input
-            .update(cx, |input, _cx| input.set_content(&model));
-        self.cloud_api_key_input
-            .update(cx, |input, _cx| input.set_content(""));
-    }
-
-    fn cycle_cloud_provider_preset(&mut self, cx: &mut Context<Self>) {
-        self.cloud_provider_preset = self.cloud_provider_preset.next();
-        let base_url = self.cloud_provider_preset.default_base_url();
-        if !base_url.is_empty() {
-            self.cloud_endpoint_input
-                .update(cx, |input, _cx| input.set_content(base_url));
+    pub(crate) fn undo_project_change(&mut self, cx: &mut Context<Self>) {
+        let Some(previous) = self.undo_stack.pop() else {
+            return;
+        };
+        if let Some(current) = self.project.clone() {
+            self.redo_stack.push(current);
         }
-        self.download_message = format!(
-            "Cloud provider preset: {}",
-            self.cloud_provider_preset.label()
-        );
+        self.project = Some(previous);
+        self.project_dirty = true;
+        self.selected_line = None;
         cx.notify();
     }
 
-    fn apply_cloud_settings(&mut self, cx: &mut Context<Self>) {
-        let endpoint = self.cloud_endpoint_input.read(cx).content();
-        let model = self.cloud_model_input.read(cx).content();
-        let api_key = self.cloud_api_key_input.read(cx).content();
-        let Some(project) = self.project.as_mut() else {
-            self.download_message = self.text("no-project").to_string();
-            cx.notify();
+    pub(crate) fn redo_project_change(&mut self, cx: &mut Context<Self>) {
+        let Some(next) = self.redo_stack.pop() else {
             return;
         };
-        if endpoint.trim().is_empty() || model.trim().is_empty() {
-            self.download_message = "Cloud endpoint and model are required".to_string();
-            cx.notify();
-            return;
+        if let Some(current) = self.project.clone() {
+            self.undo_stack.push(current);
         }
-        let mut config = project
-            .preferences
-            .cloud_lyric_model
-            .clone()
-            .unwrap_or_default();
-        config.enabled = true;
-        config.base_url = endpoint.trim().to_string();
-        config.model = model.trim().to_string();
-        config.api_key = if api_key.trim().is_empty() {
-            None
-        } else {
-            Some(api_key.trim().to_string())
-        };
-        self.cloud_provider_preset = infer_cloud_provider_preset(&config.base_url);
-        project.preferences.cloud_lyric_model = Some(config);
-        self.download_message = format!("Cloud lyric API enabled: {}", model.trim());
+        self.project = Some(next);
+        self.project_dirty = true;
+        self.selected_line = None;
         cx.notify();
     }
 
-    fn disable_cloud_api(&mut self, cx: &mut Context<Self>) {
-        if let Some(config) = self
+    pub(crate) fn set_lyric_language(&mut self, language: LyricLanguage, cx: &mut Context<Self>) {
+        if let Some(project) = self.project.as_mut() {
+            if project.preferences.language != language {
+                self.push_undo_snapshot();
+                if let Some(project) = self.project.as_mut() {
+                    project.preferences.language = language;
+                }
+                self.project_dirty = true;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn set_density(&mut self, density: RhythmDensity, cx: &mut Context<Self>) {
+        if let Some(project) = self.project.as_mut() {
+            if project.preferences.density != density {
+                self.push_undo_snapshot();
+                if let Some(project) = self.project.as_mut() {
+                    project.preferences.density = density;
+                }
+                self.project_dirty = true;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn select_line(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self
+            .project
+            .as_ref()
+            .and_then(|project| project.generated.as_ref())
+            .and_then(|generated| generated.lyrics.lines.get(index))
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
+        self.selected_line = Some(index);
+        self.editing_original_text = Some(text.clone());
+        self.lyric_edit_input.update(cx, |input, _cx| input.set_content(&text));
+        let focus = self.lyric_edit_input.read(cx).focus_handle(cx);
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    pub(crate) fn commit_line_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.selected_line else {
+            return;
+        };
+        let new_text = self.lyric_edit_input.read(cx).content();
+        let Some(generated) = self
+            .project
+            .as_ref()
+            .and_then(|project| project.generated.clone())
+        else {
+            return;
+        };
+        let current_text = generated
+            .lyrics
+            .lines
+            .get(index)
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
+        if current_text == new_text.trim() {
+            return;
+        }
+        self.push_undo_snapshot();
+        if let Some(generated) = self
             .project
             .as_mut()
-            .and_then(|project| project.preferences.cloud_lyric_model.as_mut())
+            .and_then(|project| project.generated.as_mut())
         {
-            config.enabled = false;
-            config.api_key = None;
+            let language = generated.lyrics.language.clone();
+            if let Some(line) = generated.lyrics.lines.get_mut(index) {
+                line.text = new_text.trim().to_string();
+                line.user_edited = true;
+                retime_edited_line(line, &language);
+            }
+            generated.singing_metadata = singing_metadata(&generated.lyrics);
+            generated.validation_issues = lyrics_core::lyrics::validate_alignment(&generated.lyrics);
         }
-        self.download_message = "Cloud lyric API disabled".to_string();
+        self.project_dirty = true;
+        let next_index = index + 1;
+        let has_next = self
+            .project
+            .as_ref()
+            .and_then(|project| project.generated.as_ref())
+            .map(|generated| next_index < generated.lyrics.lines.len())
+            .unwrap_or(false);
+        if has_next {
+            self.selected_line = Some(next_index);
+            let next_text = self
+                .project
+                .as_ref()
+                .and_then(|project| project.generated.as_ref())
+                .and_then(|generated| generated.lyrics.lines.get(next_index))
+                .map(|line| line.text.clone())
+                .unwrap_or_default();
+            self.editing_original_text = Some(next_text.clone());
+            self.lyric_edit_input.update(cx, |input, _cx| input.set_content(&next_text));
+        } else {
+            self.selected_line = None;
+        }
+        self.toast(ToastKind::Success, self.text("line-updated"), cx);
+    }
+
+    pub(crate) fn cancel_line_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(original) = self.editing_original_text.clone() {
+            self.lyric_edit_input.update(cx, |input, _cx| input.set_content(&original));
+        }
+        self.selected_line = None;
         cx.notify();
     }
 
-    fn use_hugging_face_cloud_model(&mut self, package: ModelPackage, cx: &mut Context<Self>) {
-        self.cloud_provider_preset = CloudProviderPreset::HuggingFace;
-        self.cloud_endpoint_input.update(cx, |input, _cx| {
-            input.set_content(CloudProviderPreset::HuggingFace.default_base_url())
-        });
-        self.cloud_model_input.update(cx, |input, _cx| {
-            input.set_content(&package.repository)
-        });
-        self.download_message = format!(
-            "Cloud model set to {}; enter a Hugging Face token and enable the API",
-            package.repository
-        );
-        cx.notify();
+    pub(crate) fn generation_preferences(&self, cx: &Context<Self>) -> Option<GenerationPreferencesForRuntime> {
+        let project = self.project.as_ref()?;
+        let mut preferences = project.preferences.clone();
+        preferences.theme = self.theme_input.read(cx).content();
+        if let Some(path) = self.app_state.active_local_model_path.clone() {
+            preferences.lyric_model_path = Some(path);
+        }
+        let cloud = &self.settings.lyric_engine.cloud;
+        if matches!(self.settings.lyric_engine.mode, LyricEngineMode::Cloud) && cloud.enabled {
+            let entered_key = self.cloud_api_key_input.read(cx).content();
+            let account = cloud_key_account(&cloud.base_url, &cloud.model);
+            let keychain_key = if cloud.store_key_in_keychain {
+                load_cloud_api_key(&account).ok().flatten()
+            } else {
+                None
+            };
+            preferences.cloud_lyric_model = Some(CloudApiModelConfig {
+                enabled: true,
+                base_url: cloud.base_url.clone(),
+                model: cloud.model.clone(),
+                api_key: if entered_key.trim().is_empty() {
+                    keychain_key
+                } else {
+                    Some(entered_key.trim().to_string())
+                },
+                timeout_seconds: cloud.timeout_seconds,
+                max_output_tokens: None,
+                temperature: None,
+            });
+        } else {
+            preferences.cloud_lyric_model = None;
+        }
+        Some(GenerationPreferencesForRuntime {
+            preferences,
+            llama_cli_path: self.app_state.llama_cli_path.clone(),
+        })
     }
 
-    fn start_generation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_generation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.job_running {
             return;
         }
-        let theme = self.theme_input.read(cx).content();
-        let Some(project) = self.project.as_mut() else {
-            self.status_message = self.text("no-project").to_string();
-            cx.notify();
+        let Some(project) = self.project.clone() else {
+            self.toast(ToastKind::Warning, self.text("no-project"), cx);
             return;
         };
-        if !theme.trim().is_empty() {
-            project.preferences.theme = theme;
+        let Some(runtime_preferences) = self.generation_preferences(cx) else {
+            return;
+        };
+        let output_directory = self.paths.working_render_directory(project.id);
+        if let Some(project) = self.project.as_mut() {
+            project.preferences = runtime_preferences.preferences.clone();
+            project.output_directory = output_directory.clone();
         }
-        let handle = start_pipeline_job(
+        let handle = start_pipeline_job_with_options(
             project.audio_path.clone(),
-            project.output_directory.clone(),
-            project.preferences.clone(),
+            output_directory,
+            runtime_preferences.preferences,
+            RuntimeExecutionOptions {
+                llama_cli_path: runtime_preferences.llama_cli_path,
+            },
         );
         self.job_events = Some(handle.events);
         self.job_running = true;
+        self.job_kind = Some(JobKind::Generate);
+        self.job_stage = None;
         self.progress = 0.0;
         self.output = None;
-        self.status_message = self.text("status-running").to_string();
+        cx.on_next_frame(window, |this, window, cx| this.poll_job(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn start_rerender(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.job_running {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let Some(generated) = project.generated.clone() else {
+            self.toast(ToastKind::Warning, self.text("no-generated-lyrics"), cx);
+            return;
+        };
+        let output_directory = self.paths.working_render_directory(project.id);
+        let handle = start_rerender_job(project.audio_path.clone(), output_directory, generated);
+        self.job_events = Some(handle.events);
+        self.job_running = true;
+        self.job_kind = Some(JobKind::Rerender);
+        self.progress = 0.0;
         cx.on_next_frame(window, |this, window, cx| this.poll_job(window, cx));
         cx.notify();
     }
@@ -347,25 +713,26 @@ impl LyricsGeneratorApp {
         let mut finished = false;
         for event in events {
             match event {
-                JobEvent::Started => self.status_message = self.text("status-running").to_string(),
-                JobEvent::Stage(stage) => {
-                    self.status_message = format!("{}: {}", self.text("status-running"), stage_name(&stage));
-                }
+                JobEvent::Started => {}
+                JobEvent::Stage(stage) => self.job_stage = Some(stage),
                 JobEvent::Progress(progress) => self.progress = progress,
                 JobEvent::Completed(output) => {
                     self.progress = 1.0;
                     self.job_running = false;
-                    self.status_message = self.text("status-complete").to_string();
+                    self.job_kind = None;
                     if let Some(project) = self.project.as_mut() {
                         project.generated = Some(output.generated.clone());
                     }
+                    self.project_dirty = true;
                     self.output = Some(output);
-                    self.active_tab = AppTab::Lyrics;
+                    self.export_drawer_open = true;
+                    self.toast(ToastKind::Success, self.text("render-complete"), cx);
                     finished = true;
                 }
                 JobEvent::Failed(message) => {
                     self.job_running = false;
-                    self.status_message = format!("{}: {}", self.text("status-failed"), message);
+                    self.job_kind = None;
+                    self.toast(ToastKind::Error, format!("{}: {}", self.text("status-failed"), message), cx);
                     finished = true;
                 }
             }
@@ -376,96 +743,121 @@ impl LyricsGeneratorApp {
         cx.notify();
     }
 
-    fn toggle_ui_language(&mut self, cx: &mut Context<Self>) {
-        self.ui_language = match self.ui_language {
-            UiLanguage::English => UiLanguage::SimplifiedChinese,
-            UiLanguage::SimplifiedChinese => UiLanguage::English,
+    pub(crate) fn save_cloud_settings(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let endpoint = self.cloud_endpoint_input.read(cx).content().trim().to_string();
+        let model = self.cloud_model_input.read(cx).content().trim().to_string();
+        let api_key = self.cloud_api_key_input.read(cx).content().trim().to_string();
+        if enabled && (endpoint.is_empty() || model.is_empty()) {
+            self.toast(ToastKind::Warning, self.text("cloud-endpoint-model-required"), cx);
+            return;
+        }
+        self.settings.lyric_engine.cloud.enabled = enabled;
+        self.settings.lyric_engine.cloud.base_url = endpoint.clone();
+        self.settings.lyric_engine.cloud.model = model.clone();
+        self.settings.lyric_engine.cloud.provider_preset = infer_cloud_provider_preset(&endpoint);
+        self.settings.lyric_engine.mode = if enabled {
+            LyricEngineMode::Cloud
+        } else {
+            LyricEngineMode::Local
         };
+        let account = cloud_key_account(&endpoint, &model);
+        let key_result = if self.settings.lyric_engine.cloud.store_key_in_keychain {
+            if api_key.is_empty() {
+                Ok(())
+            } else {
+                store_cloud_api_key(&account, &api_key)
+            }
+        } else {
+            delete_cloud_api_key(&account)
+        };
+        if let Err(error) = key_result {
+            self.toast(ToastKind::Warning, error.to_string(), cx);
+        }
+        self.persist_settings(cx);
+        self.toast(
+            ToastKind::Success,
+            if enabled { self.text("cloud-enabled") } else { self.text("cloud-disabled") },
+            cx,
+        );
+    }
+
+    pub(crate) fn set_cloud_provider(&mut self, preset: CloudProviderPreset, cx: &mut Context<Self>) {
+        self.settings.lyric_engine.cloud.provider_preset = preset;
+        if !matches!(preset, CloudProviderPreset::Custom) {
+            let url = preset.default_base_url();
+            self.cloud_endpoint_input.update(cx, |input, _cx| input.set_content(url));
+        }
         cx.notify();
     }
 
-    fn cycle_density(&mut self, cx: &mut Context<Self>) {
-        if let Some(project) = self.project.as_mut() {
-            project.preferences.density = match project.preferences.density {
-                RhythmDensity::Sparse => RhythmDensity::Balanced,
-                RhythmDensity::Balanced => RhythmDensity::Dense,
-                RhythmDensity::Dense => RhythmDensity::Sparse,
-            };
-            cx.notify();
-        }
+    pub(crate) fn toggle_keychain_storage(&mut self, cx: &mut Context<Self>) {
+        self.settings.lyric_engine.cloud.store_key_in_keychain =
+            !self.settings.lyric_engine.cloud.store_key_in_keychain;
+        self.persist_settings(cx);
     }
 
-    fn cycle_lyric_language(&mut self, cx: &mut Context<Self>) {
-        if let Some(project) = self.project.as_mut() {
-            project.preferences.language = match project.preferences.language {
-                lyrics_core::lyrics::LyricLanguage::English => {
-                    lyrics_core::lyrics::LyricLanguage::SimplifiedChinese
-                }
-                _ => lyrics_core::lyrics::LyricLanguage::English,
-            };
-            cx.notify();
-        }
+    pub(crate) fn toggle_api_key_visible(&mut self, cx: &mut Context<Self>) {
+        self.cloud_api_key_input.update(cx, |input, _cx| {
+            let masked = input.masked();
+            input.set_masked(!masked);
+        });
+        cx.notify();
     }
 
-    fn select_line(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.selected_line = Some(index);
-        let text = self
-            .project
+    pub(crate) fn start_cloud_connection_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cloud_test_running {
+            return;
+        }
+        let endpoint = self.cloud_endpoint_input.read(cx).content().trim().to_string();
+        let model = self.cloud_model_input.read(cx).content().trim().to_string();
+        let api_key = self.cloud_api_key_input.read(cx).content().trim().to_string();
+        let config = CloudApiModelConfig {
+            enabled: true,
+            base_url: endpoint,
+            model,
+            api_key: (!api_key.is_empty()).then_some(api_key),
+            timeout_seconds: self.settings.lyric_engine.cloud.timeout_seconds,
+            max_output_tokens: Some(8),
+            temperature: Some(0.0),
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(test_cloud_api_connection(&config).map_err(|error| error.to_string()));
+        });
+        self.cloud_test_events = Some(receiver);
+        self.cloud_test_running = true;
+        cx.on_next_frame(window, |this, window, cx| this.poll_cloud_connection_test(window, cx));
+        cx.notify();
+    }
+
+    fn poll_cloud_connection_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let result = self
+            .cloud_test_events
             .as_ref()
-            .and_then(|project| project.generated.as_ref())
-            .and_then(|generated| generated.lyrics.lines.get(index))
-            .map(|line| line.text.clone())
-            .unwrap_or_default();
-        self.lyric_edit_input.update(cx, |input, _cx| input.set_content(&text));
+            .and_then(|receiver| receiver.try_recv().ok());
+        if let Some(result) = result {
+            self.cloud_test_running = false;
+            match result {
+                Ok(()) => self.toast(ToastKind::Success, self.text("cloud-test-success"), cx),
+                Err(error) => self.toast(ToastKind::Error, error, cx),
+            }
+        } else if self.cloud_test_running {
+            cx.on_next_frame(window, |this, window, cx| this.poll_cloud_connection_test(window, cx));
+        }
         cx.notify();
     }
 
-    fn apply_line_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(index) = self.selected_line else {
-            return;
-        };
-        let new_text = self.lyric_edit_input.read(cx).content();
-        let Some(generated) = self
-            .project
-            .as_mut()
-            .and_then(|project| project.generated.as_mut())
-        else {
-            return;
-        };
-        let language = generated.lyrics.language.clone();
-        let Some(line) = generated.lyrics.lines.get_mut(index) else {
-            return;
-        };
-        line.text = new_text.trim().to_string();
-        line.user_edited = true;
-        retime_edited_line(line, &language);
-        generated.singing_metadata = singing_metadata(&generated.lyrics);
-        self.status_message = "Line updated".to_string();
-        cx.notify();
-    }
-
-
-    fn start_model_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_model_search_with_mode(window, cx, false);
-    }
-
-    fn start_cloud_model_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_model_search_with_mode(window, cx, true);
-    }
-
-    fn start_model_search_with_mode(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        cloud_only: bool,
-    ) {
+    pub(crate) fn start_model_search(&mut self, window: &mut Window, cx: &mut Context<Self>, cloud_only: bool) {
         if self.search_running {
             return;
         }
-        let query = self.model_search_input.read(cx).content();
+        let query = if cloud_only {
+            self.cloud_model_search_input.read(cx).content()
+        } else {
+            self.model_search_input.read(cx).content()
+        };
         if query.trim().is_empty() {
-            self.download_message = "Enter a Hugging Face search query".to_string();
-            cx.notify();
+            self.toast(ToastKind::Warning, self.text("enter-search-query"), cx);
             return;
         }
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -482,31 +874,28 @@ impl LyricsGeneratorApp {
             let _ = sender.send(result);
         });
         self.search_events = Some(receiver);
+        self.search_cloud_only = cloud_only;
         self.search_running = true;
-        self.download_message = if cloud_only {
-            "Searching Hugging Face cloud models".to_string()
-        } else {
-            "Searching Hugging Face".to_string()
-        };
         cx.on_next_frame(window, |this, window, cx| this.poll_model_search(window, cx));
         cx.notify();
     }
 
     fn poll_model_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut result = None;
-        if let Some(receiver) = &self.search_events {
-            if let Ok(value) = receiver.try_recv() {
-                result = Some(value);
-            }
-        }
+        let result = self
+            .search_events
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok());
         if let Some(result) = result {
             self.search_running = false;
             match result {
                 Ok(packages) => {
-                    self.download_message = format!("{} models found", packages.len());
-                    self.search_results = packages;
+                    if self.search_cloud_only {
+                        self.cloud_search_results = packages;
+                    } else {
+                        self.local_search_results = packages;
+                    }
                 }
-                Err(error) => self.download_message = error,
+                Err(error) => self.toast(ToastKind::Error, error, cx),
             }
         } else if self.search_running {
             cx.on_next_frame(window, |this, window, cx| this.poll_model_search(window, cx));
@@ -514,20 +903,21 @@ impl LyricsGeneratorApp {
         cx.notify();
     }
 
-    fn start_download(&mut self, package: ModelPackage, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_download(&mut self, package: ModelPackage, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_download.is_some() {
-            self.download_message = "Another download is already running".to_string();
-            cx.notify();
+            self.toast(ToastKind::Warning, self.text("download-already-running"), cx);
             return;
         }
         match HuggingFaceClient::new(None) {
             Ok(client) => {
-                let manager = DownloadManager::new(client, default_cache_root());
+                let models_directory = effective_models_directory(&self.paths, &self.app_state);
+                let manager = DownloadManager::new(client, models_directory);
                 self.active_download = Some(manager.start_download(package.clone()));
-                self.download_message = format!("Downloading {}", package.repository);
+                self.active_download_package = Some(package);
+                self.download_snapshot = None;
                 cx.on_next_frame(window, |this, window, cx| this.poll_download(window, cx));
             }
-            Err(error) => self.download_message = error.to_string(),
+            Err(error) => self.toast(ToastKind::Error, error.to_string(), cx),
         }
         cx.notify();
     }
@@ -537,12 +927,7 @@ impl LyricsGeneratorApp {
             return;
         };
         let snapshot = handle.snapshot();
-        self.download_message = format!(
-            "{} / {} MB {}",
-            snapshot.downloaded_bytes / 1_000_000,
-            snapshot.total_bytes / 1_000_000,
-            snapshot.current_file
-        );
+        self.download_snapshot = Some(snapshot.clone());
         let running = matches!(snapshot.state, DownloadState::Running);
         if running {
             self.active_download = Some(handle);
@@ -550,574 +935,366 @@ impl LyricsGeneratorApp {
         } else {
             let state = snapshot.state.clone();
             if let Err(error) = handle.finish() {
-                self.download_message = error.to_string();
+                self.toast(ToastKind::Error, error.to_string(), cx);
             } else {
-                self.download_message = match state {
-                    DownloadState::Completed => "Download complete".to_string(),
-                    DownloadState::Cancelled => "Download cancelled".to_string(),
-                    DownloadState::Failed(message) => message,
-                    DownloadState::Running => unreachable!(),
-                };
+                match state {
+                    DownloadState::Completed => self.toast(ToastKind::Success, self.text("download-complete"), cx),
+                    DownloadState::Cancelled => self.toast(ToastKind::Info, self.text("download-cancelled"), cx),
+                    DownloadState::Failed(message) => self.toast(ToastKind::Error, message, cx),
+                    DownloadState::Running => {}
+                }
             }
+            self.active_download_package = None;
         }
         cx.notify();
     }
 
-
-
-    fn select_lyric_model(&mut self, package: ModelPackage, cx: &mut Context<Self>) {
-        if package.contract.role != ModelRole::LyricGenerator
-            || !package
-                .contract
-                .runtime_families
-                .contains(&RuntimeFamily::LlamaCppGguf)
-        {
-            self.download_message = "Selected package is not a llama.cpp-compatible lyric generator".to_string();
+    pub(crate) fn cancel_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = &self.active_download {
+            handle.cancel();
             cx.notify();
+        }
+    }
+
+    pub(crate) fn select_lyric_model(&mut self, package: ModelPackage, cx: &mut Context<Self>) {
+        if package.contract.role != ModelRole::LyricGenerator
+            || !package.contract.runtime_families.contains(&RuntimeFamily::LlamaCppGguf)
+        {
+            self.toast(ToastKind::Warning, self.text("model-not-lyric-compatible"), cx);
             return;
         }
-        let Some(file) = package
-            .files
-            .iter()
-            .find(|file| !file.path.to_lowercase().contains("mmproj"))
-        else {
-            self.download_message = "Package has no primary model file".to_string();
-            cx.notify();
+        let Some(file) = package.files.iter().find(|file| !file.path.to_lowercase().contains("mmproj")) else {
+            self.toast(ToastKind::Warning, self.text("model-primary-file-missing"), cx);
             return;
         };
         let path = cached_model_file(
-            &default_cache_root(),
+            &effective_models_directory(&self.paths, &self.app_state),
             &package.repository,
             &package.revision,
             &file.path,
         );
+        self.app_state.active_local_model_path = Some(path.clone());
         if let Some(project) = self.project.as_mut() {
-            project.preferences.lyric_model_path = Some(path.clone());
+            project.preferences.lyric_model_path = Some(path);
         }
-        self.download_message = format!("Lyric model selected: {}", path.display());
+        self.persist_state(cx);
+        self.toast(ToastKind::Success, self.text("lyric-model-selected"), cx);
+    }
+
+    pub(crate) fn use_hugging_face_cloud_model(&mut self, package: ModelPackage, cx: &mut Context<Self>) {
+        self.settings.lyric_engine.cloud.provider_preset = CloudProviderPreset::HuggingFace;
+        self.cloud_endpoint_input.update(cx, |input, _cx| {
+            input.set_content(CloudProviderPreset::HuggingFace.default_base_url())
+        });
+        self.cloud_model_input.update(cx, |input, _cx| input.set_content(&package.repository));
         cx.notify();
     }
 
-    fn cancel_download(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = &self.active_download {
-            handle.cancel();
-            self.download_message = "Cancelling download".to_string();
-            cx.notify();
-        }
-    }
-
-    fn export_edited_lyrics(&mut self, cx: &mut Context<Self>) {
-        let Some(project) = &self.project else {
+    pub(crate) fn export_output(&mut self, text_only: bool, cx: &mut Context<Self>) {
+        let Some(output) = self.output.clone() else {
+            self.toast(ToastKind::Warning, self.text("no-render-output"), cx);
             return;
         };
-        let Some(generated) = &project.generated else {
-            self.status_message = "No generated lyrics to export".to_string();
-            cx.notify();
+        let Some(project) = self.project.clone() else {
             return;
         };
-        let result = (|| -> anyhow::Result<()> {
-            std::fs::create_dir_all(&project.output_directory)?;
-            std::fs::write(
-                project.output_directory.join("lyrics.json"),
-                serde_json::to_string_pretty(generated)?,
-            )?;
-            std::fs::write(
-                project.output_directory.join("lyrics.lrc"),
-                standard_lrc(&generated.lyrics),
-            )?;
-            std::fs::write(
-                project.output_directory.join("lyrics.enhanced.lrc"),
-                enhanced_lrc(&generated.lyrics),
-            )?;
-            std::fs::write(
-                project.output_directory.join("singing-metadata.json"),
-                serde_json::to_string_pretty(&generated.singing_metadata)?,
-            )?;
-            Ok(())
-        })();
-        self.status_message = match result {
-            Ok(()) => "Edited lyrics exported".to_string(),
-            Err(error) => error.to_string(),
+        let start_directory = self
+            .app_state
+            .last_export_directory
+            .clone()
+            .or_else(|| project.audio_path.parent().map(|path| path.to_path_buf()));
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(directory) = start_directory {
+            dialog = dialog.set_directory(directory);
+        }
+        let Some(mut target) = dialog.pick_folder() else {
+            return;
         };
-        cx.notify();
-    }
-
-    fn open_output_directory(&mut self, _cx: &mut Context<Self>) {
-        if let Some(project) = &self.project {
-            open_directory(&project.output_directory);
-        }
-    }
-
-    fn project_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let project = self.project.clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(section_title(self.text("project")))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(button_with_handler(self.text("import-audio"), cx.listener(|this, _, _, cx| this.import_audio(cx))))
-                    .child(button_with_handler(self.text("save-project"), cx.listener(|this, _, _, cx| this.save_current_project(cx))))
-                    .child(button_with_handler(self.text("load-project"), cx.listener(|this, _, _, cx| this.load_project_file(cx)))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(label(self.text("audio-file")))
-                    .child(label(project.as_ref().map(|project| project.audio_path.display().to_string()).unwrap_or_else(|| self.text("no-project").to_string()))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(label(self.text("output-directory")))
-                    .child(label(project.as_ref().map(|project| project.output_directory.display().to_string()).unwrap_or_default()))
-                    .child(button_with_handler("Choose output directory", cx.listener(|this, _, _, cx| this.choose_output_directory(cx)))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(label(self.text("theme")))
-                    .child(self.theme_input.clone()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(button_with_handler(
-                        format!("{}: {}", self.text("language"), lyric_language_name(project.as_ref())),
-                        cx.listener(|this, _, _, cx| this.cycle_lyric_language(cx)),
-                    ))
-                    .child(button_with_handler(
-                        format!("{}: {}", self.text("density"), density_name(project.as_ref())),
-                        cx.listener(|this, _, _, cx| this.cycle_density(cx)),
-                    )),
-            )
-            .child(button_with_handler(
-                self.text("generate"),
-                cx.listener(|this, _, window, cx| this.start_generation(window, cx)),
-            ))
-            .into_any_element()
-    }
-
-    fn lyrics_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let generated = self
-            .project
-            .as_ref()
-            .and_then(|project| project.generated.clone());
-        let mut list = div().flex().flex_col().gap_2();
-        if let Some(generated) = generated {
-            list = list.child(label(format!(
-                "{}: {:?} · {} syllables",
-                self.text("vocal-score"),
-                generated.vocal_score.origin,
-                generated.singing_metadata.len()
-            )));
-            for (index, line) in generated.lyrics.lines.iter().enumerate() {
-                let selected = self.selected_line == Some(index);
-                list = list.child(
-                    div()
-                        .id(("line", index))
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .bg(if selected { rgb(0x31517d) } else { rgb(0x263241) })
-                        .child(format!(
-                            "{} [{} {:.2}s] {}",
-                            index + 1,
-                            if line.user_edited { "edited" } else { "generated" },
-                            line.start_seconds,
-                            line.text
-                        ))
-                        .on_click(cx.listener(move |this, _, _, cx| this.select_line(index, cx))),
-                );
-            }
-        } else {
-            list = list.child(label("No generated lyrics yet."));
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(section_title(self.text("lyrics")))
-            .child(
-                div()
-                    .id("lyrics-list")
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .overflow_y_scroll()
-                    .max_h(px(420.0))
-                    .child(list),
-            )
-            .child(label("Selected line"))
-            .child(self.lyric_edit_input.clone())
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(button_with_handler("Apply line edit", cx.listener(|this, _, _, cx| this.apply_line_edit(cx))))
-                    .child(button_with_handler("Export edited lyrics", cx.listener(|this, _, _, cx| this.export_edited_lyrics(cx)))),
-            )
-            .into_any_element()
-    }
-
-    fn models_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let cloud_status = match self
-            .project
-            .as_ref()
-            .and_then(|project| project.preferences.cloud_lyric_model.as_ref())
-        {
-            Some(config) if config.enabled => format!(
-                "{}: {} ({})",
-                self.text("cloud-enabled"),
-                config.model,
-                config.base_url
-            ),
-            Some(config) => format!(
-                "{}: {} ({})",
-                self.text("cloud-configured-disabled"),
-                config.model,
-                config.base_url
-            ),
-            None => self.text("cloud-disabled").to_string(),
-        };
-        let mut list = div().flex().flex_col().gap_3();
-        for package in &self.catalog {
-            let package_for_click = package.clone();
-            let package_for_select = package_for_click.clone();
-            let package_for_cloud = package_for_click.clone();
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(0x263241))
-                    .child(label(package.repository.clone()))
-                    .child(label(format!(
-                        "role {:?} · {:.2} GB · license {}",
-                        package.contract.role,
-                        package.total_size_bytes() as f64 / 1_000_000_000.0,
-                        package.license.identifier
-                    )))
-                    .child(button_with_id(
-                        format!("download-{}", package.repository).into(),
-                        self.text("download").into(),
-                        cx.listener(move |this, _, window, cx| {
-                            this.start_download(package_for_click.clone(), window, cx)
-                        }),
-                    ))
-                    .child(button_with_id(
-                        format!("select-{}", package.repository).into(),
-                        "Use for lyrics".into(),
-                        cx.listener(move |this, _, _, cx| {
-                            this.select_lyric_model(package_for_select.clone(), cx)
-                        }),
-                    ))
-                    .when(
-                        package
-                            .contract
-                            .runtime_families
-                            .contains(&RuntimeFamily::OpenAiCompatibleApi),
-                        |this| {
-                            this.child(button_with_id(
-                                format!("cloud-{}", package.repository).into(),
-                                self.text("use-cloud-api").into(),
-                                cx.listener(move |this, _, _, cx| {
-                                    this.use_hugging_face_cloud_model(package_for_cloud.clone(), cx)
-                                }),
-                            ))
-                        },
-                    ),
-            );
-        }
-        let mut results = div().flex().flex_col().gap_3();
-        for package in self.search_results.clone() {
-            let package_for_click = package.clone();
-            let package_for_select = package_for_click.clone();
-            let package_for_cloud = package_for_click.clone();
-            results = results.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(0x20313d))
-                    .child(label(format!("search result: {}", package.repository)))
-                    .child(label(format!(
-                        "role {:?} · runtime {:?} · {} files · license {}",
-                        package.contract.role,
-                        package.contract.runtime_families,
-                        package.files.len(),
-                        package.license.identifier
-                    )))
-                    .child(button_with_id(
-                        format!("download-search-{}", package.repository).into(),
-                        self.text("download").into(),
-                        cx.listener(move |this, _, window, cx| {
-                            this.start_download(package_for_click.clone(), window, cx)
-                        }),
-                    ))
-                    .child(button_with_id(
-                        format!("select-search-{}", package.repository).into(),
-                        "Use for lyrics".into(),
-                        cx.listener(move |this, _, _, cx| {
-                            this.select_lyric_model(package_for_select.clone(), cx)
-                        }),
-                    ))
-                    .when(
-                        package
-                            .contract
-                            .runtime_families
-                            .contains(&RuntimeFamily::OpenAiCompatibleApi),
-                        |this| {
-                            this.child(button_with_id(
-                                format!("cloud-search-{}", package.repository).into(),
-                                self.text("use-cloud-api").into(),
-                                cx.listener(move |this, _, _, cx| {
-                                    this.use_hugging_face_cloud_model(package_for_cloud.clone(), cx)
-                                }),
-                            ))
-                        },
-                    ),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(section_title(self.text("models")))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(0x1e2d3a))
-                    .child(section_title(self.text("cloud-api")))
-                    .child(label(self.text("cloud-privacy")))
-                    .child(button_with_handler(
-                        format!(
-                            "{}: {}",
-                            self.text("cloud-provider"),
-                            self.cloud_provider_preset.label()
-                        ),
-                        cx.listener(|this, _, _, cx| this.cycle_cloud_provider_preset(cx)),
-                    ))
-                    .child(label(self.text("cloud-endpoint")))
-                    .child(self.cloud_endpoint_input.clone())
-                    .child(label(self.text("cloud-model")))
-                    .child(self.cloud_model_input.clone())
-                    .child(label(self.text("cloud-api-key")))
-                    .child(self.cloud_api_key_input.clone())
-                    .child(label(self.text("cloud-key-storage")))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(button_with_handler(
-                                self.text("enable-cloud-api"),
-                                cx.listener(|this, _, _, cx| this.apply_cloud_settings(cx)),
-                            ))
-                            .child(button_with_handler(
-                                self.text("disable-cloud-api"),
-                                cx.listener(|this, _, _, cx| this.disable_cloud_api(cx)),
-                            )),
-                    )
-                    .child(label(cloud_status)),
-            )
-            .child(label(self.text("search-hugging-face")))
-            .child(self.model_search_input.clone())
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(button_with_handler(
-                        self.text("search-models"),
-                        cx.listener(|this, _, window, cx| this.start_model_search(window, cx)),
-                    ))
-                    .child(button_with_handler(
-                        self.text("search-cloud-models"),
-                        cx.listener(|this, _, window, cx| this.start_cloud_model_search(window, cx)),
-                    )),
-            )
-            .child(results)
-            .child(label("Curated compatible packages"))
-            .child(list)
-            .child(label(self.download_message.clone()))
-            .when(self.active_download.is_some(), |this| {
-                this.child(button_with_handler(
-                    self.text("cancel"),
-                    cx.listener(|this, _, _, cx| this.cancel_download(cx)),
+        let artifacts = export_artifact_paths(&output, text_only);
+        let conflicts = artifacts
+            .iter()
+            .filter(|path| path.file_name().map(|name| target.join(name).exists()).unwrap_or(false))
+            .count();
+        if conflicts > 0 {
+            let choice = rfd::MessageDialog::new()
+                .set_title("Export files already exist")
+                .set_description(format!("{} files already exist in the selected folder.", conflicts))
+                .set_buttons(MessageButtons::YesNoCancelCustom(
+                    format!("Create {} subfolder", project.name),
+                    "Overwrite existing files".to_string(),
+                    "Cancel".to_string(),
                 ))
-            })
-            .into_any_element()
+                .show();
+            match choice {
+                MessageDialogResult::Yes => target = target.join(&project.name),
+                MessageDialogResult::No => {}
+                _ => return,
+            }
+        }
+        let result = (|| -> anyhow::Result<usize> {
+            std::fs::create_dir_all(&target)?;
+            let mut copied = 0;
+            for source in artifacts {
+                if !source.exists() {
+                    continue;
+                }
+                let Some(name) = source.file_name() else {
+                    continue;
+                };
+                std::fs::copy(&source, target.join(name))?;
+                copied += 1;
+            }
+            Ok(copied)
+        })();
+        match result {
+            Ok(copied) => {
+                self.app_state.last_export_directory = Some(target);
+                self.persist_state(cx);
+                self.toast(ToastKind::Success, format!("{} {}", copied, self.text("files-exported")), cx);
+            }
+            Err(error) => self.toast(ToastKind::Error, error.to_string(), cx),
+        }
     }
 
-    fn render_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let output = self.output.clone();
-        let mut content = div().flex().flex_col().gap_2();
-        if let Some(output) = output {
-            content = content
-                .child(label(format!("mixed duration: {:.2}s", output.mixed_duration_seconds)))
-                .child(label(format!("vocal: {}", output.artifacts.vocal_wav.display())))
-                .child(label(format!("mix: {}", output.artifacts.mixed_wav.display())))
-                .child(label(format!("lyrics: {}", output.artifacts.lyrics_json.display())))
-                .child(label(format!("standard LRC: {}", output.artifacts.standard_lrc.display())))
-                .child(label(format!("enhanced LRC: {}", output.artifacts.enhanced_lrc.display())))
-                .child(label(format!(
-                    "validation issues: {}",
-                    output.generated.validation_issues.len()
-                )));
-        } else {
-            content = content.child(label("No render output yet."));
+    pub(crate) fn choose_models_directory(&mut self, cx: &mut Context<Self>) {
+        if let Some(directory) = rfd::FileDialog::new().pick_folder() {
+            self.app_state.models_directory = Some(directory);
+            self.persist_state(cx);
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(section_title(self.text("render")))
-            .child(content)
-            .child(button_with_handler(
-                self.text("open-output"),
-                cx.listener(|this, _, _, cx| this.open_output_directory(cx)),
-            ))
-            .into_any_element()
     }
+
+    pub(crate) fn reset_models_directory(&mut self, cx: &mut Context<Self>) {
+        self.app_state.models_directory = None;
+        self.persist_state(cx);
+    }
+
+    pub(crate) fn use_legacy_models_directory(&mut self, cx: &mut Context<Self>) {
+        if let Some(directory) = self.legacy_models_directory.clone() {
+            self.app_state.models_directory = Some(directory);
+            self.persist_state(cx);
+            self.legacy_models_directory = None;
+        }
+    }
+
+    pub(crate) fn move_legacy_models_directory(&mut self, cx: &mut Context<Self>) {
+        if let Some(source) = self.legacy_models_directory.clone() {
+            let target = self.paths.models_dir.clone();
+            match move_directory_contents(&source, &target) {
+                Ok(()) => {
+                    self.legacy_models_directory = None;
+                    self.toast(ToastKind::Success, self.text("models-migrated"), cx);
+                }
+                Err(error) => self.toast(ToastKind::Error, error.to_string(), cx),
+            }
+        }
+    }
+
+    pub(crate) fn clear_working_cache(&mut self, cx: &mut Context<Self>) {
+        let confirmed = matches!(
+            rfd::MessageDialog::new()
+                .set_title("Clear working cache")
+                .set_description("Delete temporary renders, waveform data, and partial downloads? Downloaded models are kept.")
+                .set_buttons(MessageButtons::YesNo)
+                .show(),
+            MessageDialogResult::Yes
+        );
+        if !confirmed {
+            return;
+        }
+        let result = clear_directory_contents(&self.paths.cache_dir)
+            .and_then(|_| self.paths.ensure_directories());
+        match result {
+            Ok(()) => self.toast(ToastKind::Success, self.text("cache-cleared"), cx),
+            Err(error) => self.toast(ToastKind::Error, error.to_string(), cx),
+        }
+    }
+
+    pub(crate) fn remove_all_local_data(&mut self, cx: &mut Context<Self>) {
+        let confirmed = matches!(
+            rfd::MessageDialog::new()
+                .set_title("Remove all local data and models")
+                .set_description("This permanently deletes settings, machine state, downloaded models, working renders, cache, and logs for Lyrics Generator on this machine. Project files outside these folders are kept.")
+                .set_buttons(MessageButtons::YesNo)
+                .show(),
+            MessageDialogResult::Yes
+        );
+        if !confirmed {
+            return;
+        }
+        let result = [
+            &self.paths.config_dir,
+            &self.paths.state_dir,
+            &self.paths.data_dir,
+            &self.paths.cache_dir,
+            &self.paths.logs_dir,
+        ]
+        .into_iter()
+        .try_for_each(|directory| clear_directory_contents(directory));
+        match result {
+            Ok(()) => {
+                self.app_state = AppState::default();
+                self.settings = AppSettings::default();
+                self.toast(ToastKind::Success, self.text("local-data-removed"), cx);
+            }
+            Err(error) => self.toast(ToastKind::Error, error.to_string(), cx),
+        }
+    }
+
+    pub(crate) fn choose_llama_cli(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = rfd::FileDialog::new().pick_file() {
+            self.app_state.llama_cli_path = Some(path);
+            self.persist_state(cx);
+        }
+    }
+
+    pub(crate) fn clear_llama_cli(&mut self, cx: &mut Context<Self>) {
+        self.app_state.llama_cli_path = None;
+        self.persist_state(cx);
+    }
+
+    pub(crate) fn set_ui_language(&mut self, language: UiLanguage, cx: &mut Context<Self>) {
+        self.settings.ui.language = language;
+        self.persist_settings(cx);
+    }
+
+    pub(crate) fn set_theme_preference(&mut self, theme: ThemePreference, cx: &mut Context<Self>) {
+        self.settings.ui.theme = theme;
+        self.apply_input_appearance(cx);
+        self.persist_settings(cx);
+    }
+
+    pub(crate) fn set_font_scale(&mut self, font_scale: FontScalePreference, cx: &mut Context<Self>) {
+        self.settings.ui.font_scale = font_scale;
+        self.apply_input_appearance(cx);
+        self.persist_settings(cx);
+    }
+
+    pub(crate) fn set_backend_preference(&mut self, backend: BackendPreference, cx: &mut Context<Self>) {
+        self.settings.runtime.preferred_backend = backend;
+        self.persist_settings(cx);
+    }
+
+    pub(crate) fn copy_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+        self.toast(ToastKind::Info, self.text("path-copied"), cx);
+    }
+
+    pub(crate) fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Err(error) = open_in_file_manager(&path) {
+            self.toast(ToastKind::Error, error.to_string(), cx);
+        }
+    }
+
+    pub(crate) fn stale_render(&self) -> bool {
+        match (&self.project, &self.output) {
+            (Some(project), Some(output)) => project.generated.as_ref() != Some(&output.generated),
+            (Some(project), None) => project.generated.is_some(),
+            _ => false,
+        }
+    }
+
+    fn show_studio(&mut self, _: &ShowStudio, _: &mut Window, cx: &mut Context<Self>) {
+        self.active_view = AppView::Studio;
+        cx.notify();
+    }
+
+    fn show_models(&mut self, _: &ShowModels, _: &mut Window, cx: &mut Context<Self>) {
+        self.active_view = AppView::Models;
+        cx.notify();
+    }
+
+    fn show_settings(&mut self, _: &ShowSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.active_view = AppView::Settings;
+        cx.notify();
+    }
+
+    fn import_audio_action(&mut self, _: &ImportAudio, _: &mut Window, cx: &mut Context<Self>) {
+        self.import_audio(cx);
+    }
+
+    fn open_project_action(&mut self, _: &OpenProject, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_project_dialog(cx);
+    }
+
+    fn save_project_action(&mut self, _: &SaveProject, _: &mut Window, cx: &mut Context<Self>) {
+        self.save_current_project(cx);
+    }
+
+    fn generate_action(&mut self, _: &GenerateSong, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_generation(window, cx);
+    }
+
+    fn undo_action(&mut self, _: &UndoProjectChange, _: &mut Window, cx: &mut Context<Self>) {
+        self.undo_project_change(cx);
+    }
+
+    fn redo_action(&mut self, _: &RedoProjectChange, _: &mut Window, cx: &mut Context<Self>) {
+        self.redo_project_change(cx);
+    }
+
+    fn focus_next_action(&mut self, _: &MoveFocusNext, window: &mut Window, _: &mut Context<Self>) {
+        window.focus_next();
+    }
+
+    fn focus_previous_action(&mut self, _: &MoveFocusPrevious, window: &mut Window, _: &mut Context<Self>) {
+        window.focus_prev();
+    }
+}
+
+pub(crate) struct GenerationPreferencesForRuntime {
+    pub preferences: lyrics_core::pipeline::GenerationPreferences,
+    pub llama_cli_path: Option<PathBuf>,
 }
 
 impl Render for LyricsGeneratorApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match self.active_tab {
-            AppTab::Project => self.project_view(cx),
-            AppTab::Lyrics => self.lyrics_view(cx),
-            AppTab::Models => self.models_view(cx),
-            AppTab::Render => self.render_view(cx),
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme(window);
+        let content = match self.active_view {
+            AppView::Studio => self.studio_view(theme, cx),
+            AppView::Models => self.models_view(theme, cx),
+            AppView::Settings => self.settings_view(theme, cx),
         };
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
-            .bg(rgb(0x141a22))
-            .text_color(rgb(0xe7edf5))
+            .bg(theme.canvas)
+            .text_color(theme.text_primary)
+            .key_context("LyricsGeneratorApp")
+            .on_action(cx.listener(Self::show_studio))
+            .on_action(cx.listener(Self::show_models))
+            .on_action(cx.listener(Self::show_settings))
+            .on_action(cx.listener(Self::import_audio_action))
+            .on_action(cx.listener(Self::open_project_action))
+            .on_action(cx.listener(Self::save_project_action))
+            .on_action(cx.listener(Self::generate_action))
+            .on_action(cx.listener(Self::undo_action))
+            .on_action(cx.listener(Self::redo_action))
+            .on_action(cx.listener(Self::focus_next_action))
+            .on_action(cx.listener(Self::focus_previous_action))
+            .child(self.top_bar(theme, cx))
             .child(
                 div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .px_4()
-                    .py_3()
-                    .bg(rgb(0x1d2733))
-                    .child(section_title(self.text("app-title")))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(label(format!("{} {:.0}%", self.status_message, self.progress * 100.0)))
-                            .child(button_with_handler(
-                                self.ui_language.label(),
-                                cx.listener(|this, _, _, cx| this.toggle_ui_language(cx)),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .px_4()
-                    .py_2()
-                    .bg(rgb(0x18202a))
-                    .child(tab_button(self.text("project"), self.active_tab == AppTab::Project, cx.listener(|this, _, _, cx| {
-                        this.active_tab = AppTab::Project;
-                        cx.notify();
-                    })))
-                    .child(tab_button(self.text("lyrics"), self.active_tab == AppTab::Lyrics, cx.listener(|this, _, _, cx| {
-                        this.active_tab = AppTab::Lyrics;
-                        cx.notify();
-                    })))
-                    .child(tab_button(self.text("models"), self.active_tab == AppTab::Models, cx.listener(|this, _, _, cx| {
-                        this.active_tab = AppTab::Models;
-                        cx.notify();
-                    })))
-                    .child(tab_button(self.text("render"), self.active_tab == AppTab::Render, cx.listener(|this, _, _, cx| {
-                        this.active_tab = AppTab::Render;
-                        cx.notify();
-                    }))),
-            )
-            .child(
-                div()
-                    .id("main-content")
                     .flex_1()
-                    .overflow_y_scroll()
-                    .p_4()
+                    .overflow_hidden()
                     .child(content),
             )
+            .children(self.overlay_elements(theme, cx))
     }
 }
 
-fn button_with_handler(
-    label_text: impl Into<gpui::SharedString>,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let label = label_text.into();
-    button_with_id(label.clone(), label, handler)
+pub(crate) fn infer_cloud_provider_preset(base_url: &str) -> CloudProviderPreset {
+    let normalized = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    CloudProviderPreset::ordered()
+        .iter()
+        .copied()
+        .filter(|preset| !matches!(preset, CloudProviderPreset::Custom))
+        .find(|preset| normalized == preset.default_base_url())
+        .unwrap_or(CloudProviderPreset::Custom)
 }
 
-fn button_with_id(
-    id: gpui::SharedString,
-    label: gpui::SharedString,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .bg(rgb(0x3568a8))
-        .text_color(rgb(0xffffff))
-        .cursor_pointer()
-        .child(label)
-        .hover(|style| style.bg(rgb(0x447cbd)))
-        .on_click(handler)
-}
-
-fn tab_button(
-    label_text: &'static str,
-    selected: bool,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(label_text)
-        .px_3()
-        .py_1()
-        .rounded_md()
-        .bg(if selected { rgb(0x3568a8) } else { rgb(0x263241) })
-        .cursor_pointer()
-        .child(label_text)
-        .on_click(handler)
-}
-
-fn section_title(text: &'static str) -> impl IntoElement {
-    div().text_xl().child(text)
-}
-
-fn label(text: impl Into<gpui::SharedString>) -> impl IntoElement {
-    div().text_sm().child(text.into())
-}
-
-fn stage_name(stage: &PipelineStage) -> &'static str {
+pub(crate) fn stage_name(stage: &PipelineStage) -> &'static str {
     match stage {
         PipelineStage::Decode => "decode",
         PipelineStage::AnalyzeMusic => "analyze music",
@@ -1130,41 +1307,7 @@ fn stage_name(stage: &PipelineStage) -> &'static str {
     }
 }
 
-fn infer_cloud_provider_preset(base_url: &str) -> CloudProviderPreset {
-    let normalized = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
-    if normalized.is_empty() {
-        return CloudProviderPreset::Custom;
-    }
-    [
-        CloudProviderPreset::HuggingFace,
-        CloudProviderPreset::OpenAi,
-        CloudProviderPreset::OpenRouter,
-        CloudProviderPreset::Groq,
-        CloudProviderPreset::Together,
-        CloudProviderPreset::DeepSeek,
-    ]
-    .into_iter()
-    .find(|preset| normalized == preset.default_base_url())
-    .unwrap_or(CloudProviderPreset::Custom)
-}
-
-fn lyric_language_name(project: Option<&Project>) -> &'static str {
-    match project.map(|project| &project.preferences.language) {
-        Some(lyrics_core::lyrics::LyricLanguage::English) => "English",
-        Some(lyrics_core::lyrics::LyricLanguage::SimplifiedChinese) => "简体中文",
-        _ => "Model default",
-    }
-}
-
-fn density_name(project: Option<&Project>) -> &'static str {
-    match project.map(|project| &project.preferences.density) {
-        Some(RhythmDensity::Sparse) => "sparse",
-        Some(RhythmDensity::Dense) => "dense",
-        _ => "balanced",
-    }
-}
-
-fn retime_edited_line(line: &mut lyrics_core::lyrics::LyricLine, language: &lyrics_core::lyrics::LyricLanguage) {
+pub(crate) fn retime_edited_line(line: &mut lyrics_core::lyrics::LyricLine, language: &LyricLanguage) {
     let syllable_texts = split_syllables(&line.text, language);
     if syllable_texts.is_empty() {
         line.syllables.clear();
@@ -1189,29 +1332,47 @@ fn retime_edited_line(line: &mut lyrics_core::lyrics::LyricLine, language: &lyri
         .collect();
 }
 
-fn default_output_root() -> PathBuf {
-    home_directory().join("lyrics-generator-output")
+pub(crate) fn export_artifact_paths(output: &PipelineOutput, text_only: bool) -> Vec<PathBuf> {
+    let mut paths = vec![
+        output.artifacts.lyrics_json.clone(),
+        output.artifacts.standard_lrc.clone(),
+        output.artifacts.enhanced_lrc.clone(),
+        output.artifacts.singing_metadata_json.clone(),
+    ];
+    if !text_only {
+        paths.extend([
+            output.artifacts.analysis_json.clone(),
+            output.artifacts.vocal_wav.clone(),
+            output.artifacts.mixed_wav.clone(),
+        ]);
+    }
+    paths
 }
 
-fn default_cache_root() -> PathBuf {
-    home_directory().join(".cache").join("lyrics-generator-models")
-}
-
-fn home_directory() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn open_directory(path: &PathBuf) {
-    let _ = std::fs::create_dir_all(path);
-    let result = if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(path).spawn()
-    } else if cfg!(target_os = "windows") {
-        std::process::Command::new("explorer").arg(path).spawn()
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.2} GB", bytes as f64 / 1_000_000_000.0)
+    } else if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.1} KB", bytes as f64 / 1_000.0)
     } else {
-        std::process::Command::new("xdg-open").arg(path).spawn()
-    };
-    let _ = result;
+        format!("{} B", bytes)
+    }
 }
+
+pub(crate) fn syllable_fit_color(count: usize, target: usize, theme: Theme) -> gpui::Rgba {
+    if count == target {
+        theme.status_success
+    } else if count < target {
+        theme.status_warning
+    } else {
+        theme.status_error
+    }
+}
+
+pub(crate) fn lyric_line_syllable_count(text: &str, language: &LyricLanguage) -> usize {
+    syllable_count(text, language)
+}
+
+

@@ -59,6 +59,8 @@ pub struct SingingNoteMetadata {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct GeneratedSong {
+    #[serde(default)]
+    pub sections: Vec<Section>,
     pub vocal_score: VocalScore,
     pub lyrics: AlignedLyrics,
     pub singing_metadata: Vec<SingingNoteMetadata>,
@@ -75,6 +77,7 @@ pub fn generate_song_package(
     let singing_metadata = singing_metadata(&lyrics);
     let validation_issues = validate_alignment(&lyrics);
     GeneratedSong {
+        sections: analysis.sections.clone(),
         vocal_score,
         lyrics,
         singing_metadata,

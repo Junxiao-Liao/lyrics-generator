@@ -58,6 +58,10 @@ pub fn apply_cloud_lyric_model(
     Ok(generated)
 }
 
+pub fn test_cloud_api_connection(config: &CloudApiModelConfig) -> Result<()> {
+    invoke_chat_completion(config, "Reply only with the word ok.").map(|_| ())
+}
+
 #[derive(Serialize)]
 struct ChatCompletionRequest<'a> {
     model: &'a str,

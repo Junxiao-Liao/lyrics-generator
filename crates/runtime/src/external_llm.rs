@@ -9,6 +9,7 @@ pub fn apply_external_lyric_model(
     analysis: &MusicalAnalysis,
     preferences: &GenerationPreferences,
     mut generated: GeneratedSong,
+    llama_cli_path: Option<&Path>,
 ) -> GeneratedSong {
     let Some(model_path) = preferences.lyric_model_path.clone() else {
         return generated;
@@ -27,7 +28,7 @@ pub fn apply_external_lyric_model(
         .map(|line| line.syllables.len())
         .collect::<Vec<_>>();
     let prompt = lyric_prompt(analysis, preferences, &syllable_counts);
-    let Ok(text) = invoke_llama_cpp(&model_path, &prompt) else {
+    let Ok(text) = invoke_llama_cpp(&model_path, &prompt, llama_cli_path) else {
         return generated;
     };
     let lines = parse_lines(&text, line_count);
@@ -64,8 +65,11 @@ pub(crate) fn lyric_prompt(
     )
 }
 
-fn invoke_llama_cpp(model_path: &Path, prompt: &str) -> Result<String> {
-    let executable = std::env::var("LYRICS_LLAMA_CLI").unwrap_or_else(|_| "llama-cli".to_string());
+fn invoke_llama_cpp(model_path: &Path, prompt: &str, llama_cli_path: Option<&Path>) -> Result<String> {
+    let executable = llama_cli_path
+        .map(|path| path.as_os_str().to_os_string())
+        .or_else(|| std::env::var_os("LYRICS_LLAMA_CLI"))
+        .unwrap_or_else(|| "llama-cli".into());
     let output = Command::new(executable)
         .arg("-m")
         .arg(model_path)

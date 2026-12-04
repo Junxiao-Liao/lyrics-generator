@@ -1,15 +1,21 @@
+use crate::cloud_llm::{apply_cloud_lyric_model, cloud_lyric_model_enabled};
+use crate::external_llm::apply_external_lyric_model;
 use anyhow::{Context, Result};
 use lyrics_audio::analysis::analyze_audio;
 use lyrics_audio::audio_file::{decode_audio, write_wav, AudioBuffer};
 use lyrics_audio::mixing::{mix_mono_vocal, normalize};
 use lyrics_audio::vocal_synth::synthesize_vocal;
-use crate::cloud_llm::{apply_cloud_lyric_model, cloud_lyric_model_enabled};
-use crate::external_llm::apply_external_lyric_model;
+use lyrics_core::music::MusicalAnalysis;
 use lyrics_core::pipeline::{
     enhanced_lrc, generate_song_package, standard_lrc, GeneratedSong, GenerationPreferences,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Default)]
+pub struct RuntimeExecutionOptions {
+    pub llama_cli_path: Option<PathBuf>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PipelineArtifacts {
@@ -43,6 +49,22 @@ pub fn run_offline_pipeline_with_reporter(
     preferences: &GenerationPreferences,
     report: impl Fn(lyrics_core::job::PipelineStage, f32),
 ) -> Result<PipelineOutput> {
+    run_offline_pipeline_with_reporter_and_options(
+        input_audio_path,
+        output_directory,
+        preferences,
+        &RuntimeExecutionOptions::default(),
+        report,
+    )
+}
+
+pub fn run_offline_pipeline_with_reporter_and_options(
+    input_audio_path: &Path,
+    output_directory: &Path,
+    preferences: &GenerationPreferences,
+    options: &RuntimeExecutionOptions,
+    report: impl Fn(lyrics_core::job::PipelineStage, f32),
+) -> Result<PipelineOutput> {
     std::fs::create_dir_all(output_directory)?;
     report(lyrics_core::job::PipelineStage::Decode, 0.05);
     let backing = decode_audio(input_audio_path)
@@ -56,17 +78,50 @@ pub fn run_offline_pipeline_with_reporter(
         apply_cloud_lyric_model(&analysis, preferences, deterministic)
             .context("cloud lyric model generation failed")?
     } else {
-        apply_external_lyric_model(&analysis, preferences, deterministic)
+        apply_external_lyric_model(
+            &analysis,
+            preferences,
+            deterministic,
+            options.llama_cli_path.as_deref(),
+        )
     };
     report(lyrics_core::job::PipelineStage::ValidateLyrics, 0.58);
     report(lyrics_core::job::PipelineStage::RenderSinging, 0.72);
+    let output = synthesize_and_write(output_directory, &analysis, generated, &backing)?;
+    report(lyrics_core::job::PipelineStage::Export, 1.0);
+    Ok(output)
+}
+
+pub fn rerender_singing_with_reporter(
+    input_audio_path: &Path,
+    output_directory: &Path,
+    generated: GeneratedSong,
+    report: impl Fn(lyrics_core::job::PipelineStage, f32),
+) -> Result<PipelineOutput> {
+    std::fs::create_dir_all(output_directory)?;
+    report(lyrics_core::job::PipelineStage::Decode, 0.08);
+    let backing = decode_audio(input_audio_path)
+        .with_context(|| format!("failed to decode {}", input_audio_path.display()))?;
+    report(lyrics_core::job::PipelineStage::AnalyzeMusic, 0.24);
+    let analysis = analyze_audio(&backing);
+    report(lyrics_core::job::PipelineStage::RenderSinging, 0.58);
+    let output = synthesize_and_write(output_directory, &analysis, generated, &backing)?;
+    report(lyrics_core::job::PipelineStage::Export, 1.0);
+    Ok(output)
+}
+
+fn synthesize_and_write(
+    output_directory: &Path,
+    analysis: &MusicalAnalysis,
+    generated: GeneratedSong,
+    backing: &AudioBuffer,
+) -> Result<PipelineOutput> {
     let vocal_sample_rate = 44_100;
     let vocal_samples = synthesize_vocal(&generated.singing_metadata, vocal_sample_rate);
-    report(lyrics_core::job::PipelineStage::Mix, 0.86);
-    let mut mixed = mix_mono_vocal(&backing, &vocal_samples, vocal_sample_rate, 0.82, 0.95);
+    let mut mixed = mix_mono_vocal(backing, &vocal_samples, vocal_sample_rate, 0.82, 0.95);
     normalize(&mut mixed, 0.94);
     let artifacts = artifact_paths(output_directory);
-    write_json(&artifacts.analysis_json, &analysis)?;
+    write_json(&artifacts.analysis_json, analysis)?;
     write_json(&artifacts.lyrics_json, &generated.lyrics)?;
     write_json(&artifacts.singing_metadata_json, &generated.singing_metadata)?;
     std::fs::write(&artifacts.standard_lrc, standard_lrc(&generated.lyrics))?;
@@ -80,7 +135,6 @@ pub fn run_offline_pipeline_with_reporter(
         },
     )?;
     write_wav(&artifacts.mixed_wav, &mixed)?;
-    report(lyrics_core::job::PipelineStage::Export, 1.0);
     Ok(PipelineOutput {
         artifacts,
         generated,
