@@ -71,6 +71,11 @@ jobs:
       - name: Package Linux bundles
         if: runner.os == 'Linux'
         run: |
+          mkdir -p "$HOME/.cache/.cargo-packager/AppImage"
+          if [ ! -f "$HOME/.cache/.cargo-packager/AppImage/AppRun-x86_64" ]; then
+            curl -sL -o "$HOME/.cache/.cargo-packager/AppImage/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          fi
+          chmod 755 "$HOME/.cache/.cargo-packager/AppImage/AppRun-x86_64"
           cargo packager --release --formats appimage,deb --manifest-path crates/app/Cargo.toml --out-dir dist/raw
           mkdir -p dist/final
           find dist/raw -name '*.AppImage' -exec cp {} "dist/final/lyrics-generator-${{ steps.meta.outputs.version }}-linux-x64.AppImage" \;
