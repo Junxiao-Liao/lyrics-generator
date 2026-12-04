@@ -80,6 +80,28 @@ impl HuggingFaceClient {
         response.json().context("failed to decode Hugging Face search results")
     }
 
+    pub fn search_inference_models(&self, query: &str, limit: usize) -> Result<Vec<HfModelInfo>> {
+        let limit = limit.min(100).to_string();
+        let url = format!("{}/api/models", self.endpoint);
+        let response = self
+            .client
+            .get(url)
+            .query(&[
+                ("search", query),
+                ("limit", limit.as_str()),
+                ("full", "true"),
+                ("inference_provider", "all"),
+                ("pipeline_tag", "text-generation"),
+            ])
+            .send()
+            .context("Hugging Face inference model search request failed")?
+            .error_for_status()
+            .context("Hugging Face inference model search returned an error")?;
+        response
+            .json()
+            .context("failed to decode Hugging Face inference search results")
+    }
+
     pub fn model_info(&self, repository: &str, revision: Option<&str>) -> Result<HfModelInfo> {
         let mut url = format!("{}/api/models/{}", self.endpoint, repository);
         if let Some(revision) = revision {

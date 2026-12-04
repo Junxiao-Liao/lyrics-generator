@@ -19,6 +19,7 @@ pub enum RuntimeFamily {
     Onnx,
     EmbeddedRust,
     ExternalCommand,
+    OpenAiCompatibleApi,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

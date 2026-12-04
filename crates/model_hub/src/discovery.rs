@@ -13,6 +13,42 @@ pub fn search_model_packages(
     Ok(models.iter().map(package_from_model_info).collect())
 }
 
+pub fn search_cloud_model_packages(
+    client: &HuggingFaceClient,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<ModelPackage>> {
+    let models = client.search_inference_models(query, limit)?;
+    Ok(models
+        .iter()
+        .map(|info| {
+            let mut package = package_from_model_info(info);
+            package.contract.role = ModelRole::LyricGenerator;
+            package.contract.required_inputs = required_inputs(&ModelRole::LyricGenerator);
+            package.contract.output_type = output_type(&ModelRole::LyricGenerator);
+            if !package
+                .contract
+                .runtime_families
+                .contains(&RuntimeFamily::OpenAiCompatibleApi)
+            {
+                package
+                    .contract
+                    .runtime_families
+                    .push(RuntimeFamily::OpenAiCompatibleApi);
+            }
+            if !package
+                .contract
+                .capabilities
+                .iter()
+                .any(|capability| capability == "cloud-api")
+            {
+                package.contract.capabilities.push("cloud-api".to_string());
+            }
+            package
+        })
+        .collect())
+}
+
 pub fn package_from_model_info(info: &crate::api::HfModelInfo) -> ModelPackage {
     let role = infer_role(info);
     let runtime_family = infer_runtime_family(info, &role);
