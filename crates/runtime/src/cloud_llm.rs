@@ -128,8 +128,9 @@ fn invoke_chat_completion(config: &CloudApiModelConfig, prompt: &str) -> Result<
         max_tokens: config.max_output_tokens,
     };
     let endpoint = chat_completions_url(&config.base_url);
+    let api_key = resolve_api_key(config);
     let mut request = client.post(endpoint.clone()).json(&request_body);
-    if let Some(api_key) = resolve_api_key(config) {
+    if let Some(api_key) = api_key.as_deref() {
         request = request.bearer_auth(api_key);
     }
     let response = request
@@ -143,7 +144,7 @@ fn invoke_chat_completion(config: &CloudApiModelConfig, prompt: &str) -> Result<
         anyhow::bail!(
             "cloud lyric API returned {}: {}",
             status,
-            error_body_preview(&body)
+            error_body_preview(&body, api_key.as_deref())
         );
     }
     let response_body: ChatCompletionResponse = serde_json::from_str(&body)
@@ -202,8 +203,12 @@ fn endpoint_environment_variables(base_url: &str) -> Vec<&'static str> {
     }
 }
 
-fn error_body_preview(body: &str) -> String {
-    let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+fn error_body_preview(body: &str, api_key: Option<&str>) -> String {
+    let redacted = api_key
+        .filter(|key| !key.is_empty())
+        .map(|key| body.replace(key, "[redacted]"))
+        .unwrap_or_else(|| body.to_string());
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     let character_count = collapsed.chars().count();
     let mut preview = collapsed.chars().take(500).collect::<String>();
     if character_count > 500 {
