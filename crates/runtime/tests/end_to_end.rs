@@ -41,8 +41,8 @@ fn cloud_api_pipeline_uses_openai_compatible_lyric_model() {
             model: "cloud-test-model".to_string(),
             api_key: Some("cloud-test-key".to_string()),
             timeout_seconds: 10,
-            max_output_tokens: 512,
-            temperature: 0.7,
+            max_output_tokens: Some(512),
+            temperature: Some(0.7),
         }),
         ..GenerationPreferences::default()
     };

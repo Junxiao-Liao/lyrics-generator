@@ -62,8 +62,10 @@ pub fn apply_cloud_lyric_model(
 struct ChatCompletionRequest<'a> {
     model: &'a str,
     messages: Vec<ChatCompletionMessageRequest<'a>>,
-    temperature: f32,
-    max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -117,19 +119,12 @@ fn invoke_chat_completion(config: &CloudApiModelConfig, prompt: &str) -> Result<
         .timeout(Duration::from_secs(config.timeout_seconds.max(1)))
         .build()
         .context("failed to construct cloud lyric API client")?;
-    let system_prompt = "You are a songwriting assistant. Write original singable lyrics only; never reproduce existing copyrighted lyrics.";
     let request_body = ChatCompletionRequest {
         model: config.model.trim(),
-        messages: vec![
-            ChatCompletionMessageRequest {
-                role: "system",
-                content: system_prompt,
-            },
-            ChatCompletionMessageRequest {
-                role: "user",
-                content: prompt,
-            },
-        ],
+        messages: vec![ChatCompletionMessageRequest {
+            role: "user",
+            content: prompt,
+        }],
         temperature: config.temperature,
         max_tokens: config.max_output_tokens,
     };

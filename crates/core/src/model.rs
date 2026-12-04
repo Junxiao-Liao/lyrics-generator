@@ -30,8 +30,10 @@ pub struct CloudApiModelConfig {
     #[serde(skip)]
     pub api_key: Option<String>,
     pub timeout_seconds: u64,
-    pub max_output_tokens: u32,
-    pub temperature: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
 }
 
 impl Default for CloudApiModelConfig {
@@ -42,8 +44,8 @@ impl Default for CloudApiModelConfig {
             model: String::new(),
             api_key: None,
             timeout_seconds: 90,
-            max_output_tokens: 768,
-            temperature: 0.8,
+            max_output_tokens: None,
+            temperature: None,
         }
     }
 }
