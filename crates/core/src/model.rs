@@ -21,6 +21,32 @@ pub enum RuntimeFamily {
     ExternalCommand,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct CloudApiModelConfig {
+    pub enabled: bool,
+    pub base_url: String,
+    pub model: String,
+    #[serde(skip)]
+    pub api_key: Option<String>,
+    pub timeout_seconds: u64,
+    pub max_output_tokens: u32,
+    pub temperature: f32,
+}
+
+impl Default for CloudApiModelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: String::new(),
+            model: String::new(),
+            api_key: None,
+            timeout_seconds: 90,
+            max_output_tokens: 768,
+            temperature: 0.8,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum LicenseRisk {
     Permissive,

@@ -2,6 +2,7 @@ use crate::lyrics::{
     phoneme_for_syllable, split_syllables, syllable_count, validate_alignment, AlignedLyrics,
     AlignedSyllable, LyricLanguage, LyricLine, LyricLineDraft, SyllableSlot, ValidationIssue,
 };
+use crate::model::CloudApiModelConfig;
 use crate::music::{
     ChordEvent, MelodyNote, MusicalAnalysis, MusicalMode, Section, SectionKind, VocalScore,
     VocalScoreOrigin,
@@ -27,6 +28,8 @@ pub struct GenerationPreferences {
     pub seed: u64,
     #[serde(default)]
     pub lyric_model_path: Option<PathBuf>,
+    #[serde(default)]
+    pub cloud_lyric_model: Option<CloudApiModelConfig>,
 }
 
 impl Default for GenerationPreferences {
@@ -39,6 +42,7 @@ impl Default for GenerationPreferences {
             vocal_range_high_midi: 76,
             seed: 7,
             lyric_model_path: None,
+            cloud_lyric_model: None,
         }
     }
 }

@@ -36,7 +36,7 @@ pub fn apply_external_lyric_model(
     generated
 }
 
-fn lyric_prompt(
+pub(crate) fn lyric_prompt(
     analysis: &MusicalAnalysis,
     preferences: &GenerationPreferences,
     line_count: usize,
@@ -71,7 +71,7 @@ fn invoke_llama_cpp(model_path: &Path, prompt: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-fn parse_lines(text: &str, expected: usize) -> Vec<String> {
+pub(crate) fn parse_lines(text: &str, expected: usize) -> Vec<String> {
     text.lines()
         .map(|line| {
             line.trim()
@@ -85,7 +85,7 @@ fn parse_lines(text: &str, expected: usize) -> Vec<String> {
         .collect()
 }
 
-fn replace_line_text(
+pub(crate) fn replace_line_text(
     line: &mut LyricLine,
     text: &str,
     language: &lyrics_core::lyrics::LyricLanguage,

@@ -3,6 +3,7 @@ use lyrics_audio::analysis::analyze_audio;
 use lyrics_audio::audio_file::{decode_audio, write_wav, AudioBuffer};
 use lyrics_audio::mixing::{mix_mono_vocal, normalize};
 use lyrics_audio::vocal_synth::synthesize_vocal;
+use crate::cloud_llm::{apply_cloud_lyric_model, cloud_lyric_model_enabled};
 use crate::external_llm::apply_external_lyric_model;
 use lyrics_core::pipeline::{
     enhanced_lrc, generate_song_package, standard_lrc, GeneratedSong, GenerationPreferences,
@@ -50,11 +51,13 @@ pub fn run_offline_pipeline_with_reporter(
     let analysis = analyze_audio(&backing);
     report(lyrics_core::job::PipelineStage::PlanVocalScore, 0.42);
     report(lyrics_core::job::PipelineStage::GenerateLyrics, 0.5);
-    let generated = apply_external_lyric_model(
-        &analysis,
-        preferences,
-        generate_song_package(&analysis, preferences),
-    );
+    let deterministic = generate_song_package(&analysis, preferences);
+    let generated = if cloud_lyric_model_enabled(preferences) {
+        apply_cloud_lyric_model(&analysis, preferences, deterministic)
+            .context("cloud lyric model generation failed")?
+    } else {
+        apply_external_lyric_model(&analysis, preferences, deterministic)
+    };
     report(lyrics_core::job::PipelineStage::ValidateLyrics, 0.58);
     report(lyrics_core::job::PipelineStage::RenderSinging, 0.72);
     let vocal_sample_rate = 44_100;

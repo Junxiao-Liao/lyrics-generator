@@ -3193,6 +3193,7 @@ dependencies = [
  "anyhow",
  "lyrics_audio",
  "lyrics_core",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

@@ -12,6 +12,7 @@ lyrics_audio = { path = "../audio" }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
 tempfile = "3.14"
