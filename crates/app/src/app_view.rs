@@ -152,7 +152,8 @@ impl LyricsGeneratorApp {
         }
         let settings = load_settings(&paths);
         let app_state = load_state(&paths);
-        let legacy_models_directory = legacy_models_directory_needs_migration(&paths);
+        let legacy_models_directory = legacy_models_directory_needs_migration(&paths)
+            .filter(|legacy| app_state.models_directory.as_ref() != Some(legacy));
         let initial_theme = if matches!(settings.ui.theme, ThemePreference::Light) {
             Theme::light()
         } else {
@@ -812,11 +813,16 @@ impl LyricsGeneratorApp {
         let endpoint = self.cloud_endpoint_input.read(cx).content().trim().to_string();
         let model = self.cloud_model_input.read(cx).content().trim().to_string();
         let api_key = self.cloud_api_key_input.read(cx).content().trim().to_string();
+        let keychain_key = if api_key.is_empty() && self.settings.lyric_engine.cloud.store_key_in_keychain {
+            load_cloud_api_key(&cloud_key_account(&endpoint, &model)).ok().flatten()
+        } else {
+            None
+        };
         let config = CloudApiModelConfig {
             enabled: true,
             base_url: endpoint,
             model,
-            api_key: (!api_key.is_empty()).then_some(api_key),
+            api_key: if api_key.is_empty() { keychain_key } else { Some(api_key) },
             timeout_seconds: self.settings.lyric_engine.cloud.timeout_seconds,
             max_output_tokens: Some(8),
             temperature: Some(0.0),
