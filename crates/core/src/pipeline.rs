@@ -527,7 +527,7 @@ fn generate_chinese_line(
     text
 }
 
-fn fit_text_to_slot_count(text: &str, slot_count: usize, language: &LyricLanguage) -> String {
+pub fn fit_text_to_slot_count(text: &str, slot_count: usize, language: &LyricLanguage) -> String {
     let mut result = text.trim().to_string();
     for _ in 0..128 {
         let count = syllable_count(&result, language);

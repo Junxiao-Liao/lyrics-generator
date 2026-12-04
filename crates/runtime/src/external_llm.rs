@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use lyrics_core::lyrics::{phoneme_for_syllable, split_syllables, AlignedSyllable, LyricLine};
 use lyrics_core::music::MusicalAnalysis;
-use lyrics_core::pipeline::{GeneratedSong, GenerationPreferences};
+use lyrics_core::pipeline::{fit_text_to_slot_count, GeneratedSong, GenerationPreferences};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -20,7 +20,13 @@ pub fn apply_external_lyric_model(
     if line_count == 0 {
         return generated;
     }
-    let prompt = lyric_prompt(analysis, preferences, line_count);
+    let syllable_counts = generated
+        .lyrics
+        .lines
+        .iter()
+        .map(|line| line.syllables.len())
+        .collect::<Vec<_>>();
+    let prompt = lyric_prompt(analysis, preferences, &syllable_counts);
     let Ok(text) = invoke_llama_cpp(&model_path, &prompt) else {
         return generated;
     };
@@ -39,15 +45,22 @@ pub fn apply_external_lyric_model(
 pub(crate) fn lyric_prompt(
     analysis: &MusicalAnalysis,
     preferences: &GenerationPreferences,
-    line_count: usize,
+    syllable_counts: &[usize],
 ) -> String {
+    let syllable_requirements = syllable_counts
+        .iter()
+        .enumerate()
+        .map(|(index, count)| format!("{}:{}", index + 1, count))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "Write exactly {} original song lyric lines. Language: {}. Theme: {}. Tempo: {:.1} BPM. Musical mode: {:?}. Lines must be singable, concise, non-infringing, and must not reuse existing song lyrics. Return only the lines, one per line, without numbering or explanation.",
-        line_count,
+        "Write exactly {} original song lyric lines. Language: {}. Theme: {}. Tempo: {:.1} BPM. Musical mode: {:?}. Mandatory syllable count for each line as line:syllables: {}. For Chinese, count each syllabic character as one syllable. Lines must be singable, concise, non-infringing, and must not reuse existing song lyrics. Return only the lines, one per line, without numbering or explanation.",
+        syllable_counts.len(),
         preferences.language.code(),
         preferences.theme,
         analysis.beat_grid.tempo_bpm,
-        analysis.key.mode
+        analysis.key.mode,
+        syllable_requirements
     )
 }
 
@@ -90,10 +103,6 @@ pub(crate) fn replace_line_text(
     text: &str,
     language: &lyrics_core::lyrics::LyricLanguage,
 ) {
-    let syllable_texts = split_syllables(text, language);
-    if syllable_texts.is_empty() {
-        return;
-    }
     let original_slots = line
         .syllables
         .iter()
@@ -109,7 +118,12 @@ pub(crate) fn replace_line_text(
     if original_slots.is_empty() {
         return;
     }
-    line.text = text.to_string();
+    let fitted_text = fit_text_to_slot_count(text, original_slots.len(), language);
+    let syllable_texts = split_syllables(&fitted_text, language);
+    if syllable_texts.is_empty() {
+        return;
+    }
+    line.text = fitted_text;
     line.syllables = syllable_texts
         .iter()
         .take(original_slots.len())

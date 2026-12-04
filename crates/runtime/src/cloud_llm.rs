@@ -37,7 +37,13 @@ pub fn apply_cloud_lyric_model(
     if line_count == 0 {
         return Ok(generated);
     }
-    let prompt = lyric_prompt(analysis, preferences, line_count);
+    let syllable_counts = generated
+        .lyrics
+        .lines
+        .iter()
+        .map(|line| line.syllables.len())
+        .collect::<Vec<_>>();
+    let prompt = lyric_prompt(analysis, preferences, &syllable_counts);
     let response_text = invoke_chat_completion(&config, &prompt)?;
     let lines = parse_lines(&response_text, line_count);
     if lines.is_empty() {

@@ -109,7 +109,11 @@ fn english_word_syllables(word: &str) -> usize {
         .collect::<String>()
         .to_lowercase();
     if letters.is_empty() {
-        return 0;
+        return if word.chars().any(|character| character.is_ascii_digit()) {
+            1
+        } else {
+            0
+        };
     }
     let vowels = ['a', 'e', 'i', 'o', 'u', 'y'];
     let mut groups = 0usize;
