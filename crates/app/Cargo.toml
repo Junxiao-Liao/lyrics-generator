@@ -36,7 +36,7 @@ icons = [
 ]
 resources = []
 fileAssociations = [
-    { extensions = ["lyricproj"], name = "Lyrics Generator Project", description = "Lyrics Generator project file", role = "Editor" },
+    { extensions = ["lyricproj"], name = "Lyrics Generator Project", description = "Lyrics Generator project file", role = "editor" },
 ]
 
 [package.metadata.packager.linux]
