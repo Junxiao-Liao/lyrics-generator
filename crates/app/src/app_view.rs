@@ -824,13 +824,21 @@ impl LyricsGeneratorApp {
                             this.select_lyric_model(package_for_select.clone(), cx)
                         }),
                     ))
-                    .child(button_with_id(
-                        format!("cloud-{}", package.repository).into(),
-                        self.text("use-cloud-api").into(),
-                        cx.listener(move |this, _, _, cx| {
-                            this.use_hugging_face_cloud_model(package_for_cloud.clone(), cx)
-                        }),
-                    )),
+                    .when(
+                        package
+                            .contract
+                            .runtime_families
+                            .contains(&RuntimeFamily::OpenAiCompatibleApi),
+                        |this| {
+                            this.child(button_with_id(
+                                format!("cloud-{}", package.repository).into(),
+                                self.text("use-cloud-api").into(),
+                                cx.listener(move |this, _, _, cx| {
+                                    this.use_hugging_face_cloud_model(package_for_cloud.clone(), cx)
+                                }),
+                            ))
+                        },
+                    ),
             );
         }
         let mut results = div().flex().flex_col().gap_3();
@@ -868,13 +876,21 @@ impl LyricsGeneratorApp {
                             this.select_lyric_model(package_for_select.clone(), cx)
                         }),
                     ))
-                    .child(button_with_id(
-                        format!("cloud-search-{}", package.repository).into(),
-                        self.text("use-cloud-api").into(),
-                        cx.listener(move |this, _, _, cx| {
-                            this.use_hugging_face_cloud_model(package_for_cloud.clone(), cx)
-                        }),
-                    )),
+                    .when(
+                        package
+                            .contract
+                            .runtime_families
+                            .contains(&RuntimeFamily::OpenAiCompatibleApi),
+                        |this| {
+                            this.child(button_with_id(
+                                format!("cloud-search-{}", package.repository).into(),
+                                self.text("use-cloud-api").into(),
+                                cx.listener(move |this, _, _, cx| {
+                                    this.use_hugging_face_cloud_model(package_for_cloud.clone(), cx)
+                                }),
+                            ))
+                        },
+                    ),
             );
         }
         div()
