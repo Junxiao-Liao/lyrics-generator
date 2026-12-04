@@ -46,6 +46,6 @@ generateDesktopEntry = true
 displayLanguageSelector = false
 installMode = "currentUser"
 
-[package.metadata.packager.debian]
+[package.metadata.packager.deb]
 section = "sound"
 priority = "optional"
