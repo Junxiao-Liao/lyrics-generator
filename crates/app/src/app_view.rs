@@ -135,6 +135,7 @@ pub struct LyricsGeneratorApp {
 }
 
 impl LyricsGeneratorApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cx: &mut Context<Self>,
         theme_input: Entity<TextInput>,

@@ -19,3 +19,33 @@ gpui = "0.2.2"
 libc.workspace = true
 rfd = "0.15"
 unicode-segmentation = "1.12"
+
+[package.metadata.packager]
+productName = "Lyrics Generator"
+identifier = "dev.lyrics-generator.app"
+description = "Generate aligned lyrics and singing from your songs"
+longDescription = "Lyrics Generator analyzes audio, plans a vocal score, and renders aligned lyrics and singing locally or with OpenAI-compatible cloud models."
+copyright = "Lyrics Generator contributors"
+
+icons = [
+    "packaging-icons/32x32.png",
+    "packaging-icons/128x128.png",
+    "packaging-icons/128x128@2x.png",
+    "packaging-icons/icon.icns",
+    "packaging-icons/icon.ico",
+]
+resources = []
+fileAssociations = [
+    { extensions = ["lyricproj"], name = "Lyrics Generator Project", description = "Lyrics Generator project file", role = "Editor" },
+]
+
+[package.metadata.packager.linux]
+generateDesktopEntry = true
+
+[package.metadata.packager.nsis]
+displayLanguageSelector = false
+installMode = "currentUser"
+
+[package.metadata.packager.debian]
+section = "sound"
+priority = "optional"

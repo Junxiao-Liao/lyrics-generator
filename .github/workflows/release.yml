@@ -29,7 +29,7 @@ jobs:
       - run: cargo test -p lyrics_runtime --test end_to_end --locked -- --nocapture
 
   build:
-    name: build release binary (${{ matrix.os }})
+    name: build native packages (${{ matrix.os }})
     needs: end-to-end
     runs-on: ${{ matrix.os }}
     strategy:
@@ -38,29 +38,62 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: echo "version=${GITHUB_REF_NAME#release/}" >> "$GITHUB_OUTPUT"
       - name: Install Linux GUI dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype6-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev
+          sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype6-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev librsvg2-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked -p lyrics-generator
-      - name: Package Unix binary
-        if: runner.os != 'Windows'
-        run: |
-          mkdir -p dist
-          tar -czf "dist/lyrics-generator-${{ runner.os }}-${{ runner.arch }}.tar.gz" -C target/release lyrics-generator
-      - name: Package Windows binary
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked
+      - name: Build release binary
+        run: cargo build --release --locked -p lyrics-generator
+      - name: Package Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path target/release/lyrics-generator.exe -DestinationPath "dist/lyrics-generator-${{ runner.os }}-${{ runner.arch }}.zip" -Force
+          cargo packager --release --formats nsis --manifest-path crates/app/Cargo.toml --out-dir dist/raw
+          New-Item -ItemType Directory -Force dist/final | Out-Null
+          Get-ChildItem dist/raw -Recurse -Filter *.exe | ForEach-Object {
+            Copy-Item $_.FullName "dist/final/lyrics-generator-${{ steps.meta.outputs.version }}-windows-x64-setup.exe"
+          }
+      - name: Package macOS bundle
+        if: runner.os == 'macOS'
+        run: |
+          cargo packager --release --formats dmg --manifest-path crates/app/Cargo.toml --out-dir dist/raw
+          mkdir -p dist/final
+          find dist/raw -name '*.dmg' -exec cp {} "dist/final/lyrics-generator-${{ steps.meta.outputs.version }}-macos-$(uname -m).dmg" \;
+      - name: Package Linux bundles
+        if: runner.os == 'Linux'
+        run: |
+          cargo packager --release --formats appimage,deb --manifest-path crates/app/Cargo.toml --out-dir dist/raw
+          mkdir -p dist/final
+          find dist/raw -name '*.AppImage' -exec cp {} "dist/final/lyrics-generator-${{ steps.meta.outputs.version }}-linux-x64.AppImage" \;
+          find dist/raw -name '*.deb' -exec cp {} "dist/final/lyrics-generator-${{ steps.meta.outputs.version }}-linux-x64.deb" \;
+      - name: Package portable archive (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p portable-staging/lyrics-generator-portable
+          cp target/release/lyrics-generator portable-staging/lyrics-generator-portable/
+          touch portable-staging/lyrics-generator-portable/portable
+          tar -czf "dist/final/lyrics-generator-${{ steps.meta.outputs.version }}-${{ runner.os }}-x64-portable.tar.gz" -C portable-staging lyrics-generator-portable
+      - name: Package portable archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force portable-staging/lyrics-generator-portable | Out-Null
+          Copy-Item target/release/lyrics-generator.exe portable-staging/lyrics-generator-portable/
+          New-Item -ItemType File -Force portable-staging/lyrics-generator-portable/portable | Out-Null
+          Compress-Archive -Path portable-staging/lyrics-generator-portable -DestinationPath "dist/final/lyrics-generator-${{ steps.meta.outputs.version }}-windows-x64-portable.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
           name: lyrics-generator-${{ matrix.os }}
-          path: dist/*
+          path: dist/final/*
           if-no-files-found: error
 
   publish:

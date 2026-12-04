@@ -317,6 +317,7 @@ impl LyricsGeneratorApp {
         container.child(list).into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lyric_line_row(
         &mut self,
         theme: Theme,
