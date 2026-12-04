@@ -164,6 +164,13 @@ fn english(key: &str) -> &'static str {
         "theme-system" => "System",
         "use-cloud" => "Use in cloud form",
         "use-for-lyrics" => "Use for lyrics",
+        "change-in-models" => "Change in Models →",
+        "creative-direction" => "Creative Direction",
+        "duration" => "Duration",
+        "edit-hint" => "Enter save · Esc cancel",
+        "issues" => "issues",
+        "passing" => "passing",
+        "replace-audio" => "Replace audio",
         _ => "Missing translation",
     }
 }
@@ -310,6 +317,13 @@ fn chinese(key: &str) -> &'static str {
         "theme-system" => "跟随系统",
         "use-cloud" => "以云端形式使用",
         "use-for-lyrics" => "用于歌词",
+        "change-in-models" => "前往模型页调整 →",
+        "creative-direction" => "创作方向",
+        "duration" => "时长",
+        "edit-hint" => "回车保存 · Esc 取消",
+        "issues" => "个问题",
+        "passing" => "通过",
+        "replace-audio" => "替换音频",
         _ => "缺少翻译",
     }
 }

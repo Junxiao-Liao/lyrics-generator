@@ -101,6 +101,15 @@ impl LyricsGeneratorApp {
             .border_r_1()
             .border_color(theme.border_subtle)
             .child(section_title(theme, self.text("song-brief")))
+            .child(self.audio_file_summary(theme, cx))
+            .child(button_with_handler(
+                theme,
+                self.text("replace-audio"),
+                ButtonTone::Ghost,
+                !generating,
+                cx.listener(|this, _, _, cx| this.import_audio(cx)),
+            ))
+            .child(label_text(theme, self.text("creative-direction")))
             .child(label_text(theme, self.text("theme")))
             .child(self.theme_input.clone())
             .child(label_text(theme, self.text("language")))
@@ -158,6 +167,18 @@ impl LyricsGeneratorApp {
                     .gap_2()
                     .child(icon("icons/cpu.svg", theme.accent_primary, 14.0))
                     .child(caption_text(theme, engine_summary)),
+            )
+            .child(
+                div()
+                    .id("change-in-models")
+                    .text_size(px(11.0))
+                    .text_color(theme.accent_primary)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_view = crate::app_view::AppView::Models;
+                        cx.notify();
+                    }))
+                    .child(self.text("change-in-models")),
             )
             .child(
                 div().flex_1()
@@ -299,7 +320,14 @@ impl LyricsGeneratorApp {
                 let section_label = generated
                     .sections
                     .get(line.section_index)
-                    .map(|section| section_kind_label(&section.kind).to_string())
+                    .map(|section| {
+                        format!(
+                            "{}  {} – {}",
+                            section_kind_label(&section.kind),
+                            format_time(section.start_seconds),
+                            format_time(section.end_seconds)
+                        )
+                    })
                     .unwrap_or_else(|| format!("Section {}", line.section_index + 1));
                 list = list.child(
                     div()
@@ -352,7 +380,10 @@ impl LyricsGeneratorApp {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(monospace_caption(theme, format!("{:02}", index + 1)))
+                    .child(monospace_caption(
+                        theme,
+                        format!("{:02}  {}", index + 1, format_time(line.start_seconds)),
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -379,9 +410,70 @@ impl LyricsGeneratorApp {
         if is_selected {
             row = row
                 .child(self.lyric_edit_input.clone())
-                .child(beat_ribbon(theme, line));
+                .child(beat_ribbon(theme, line))
+                .child(monospace_caption(theme, self.text("edit-hint")));
         }
         row.into_any_element()
+    }
+
+
+    fn audio_file_summary(&mut self, theme: Theme, _cx: &mut Context<Self>) -> AnyElement {
+        let Some(project) = self.project.as_ref() else {
+            return div().into_any_element();
+        };
+        let name = project
+            .audio_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let duration = project
+            .generated
+            .as_ref()
+            .and_then(|generated| generated.sections.iter().map(|section| section.end_seconds).reduce(f64::max))
+            .map(format_time);
+        div()
+            .p_2()
+            .rounded(px(6.0))
+            .bg(theme.elevated)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon("icons/file-audio.svg", theme.accent_primary, 14.0))
+                    .child(caption_text(theme, name)),
+            )
+            .when_some(duration, |element, duration| {
+                element.child(monospace_caption(theme, format!("{} {}", self.text("duration"), duration)))
+            })
+            .into_any_element()
+    }
+
+    fn validation_summary(&mut self, theme: Theme) -> AnyElement {
+        let Some(generated) = self
+            .project
+            .as_ref()
+            .and_then(|project| project.generated.as_ref())
+        else {
+            return div().into_any_element();
+        };
+        let total = generated.lyrics.lines.len();
+        let issues = generated.validation_issues.len();
+        let (color, label) = if issues == 0 {
+            (theme.status_success, format!("{} {}/{} {}", self.text("validation"), total, total, self.text("passing")))
+        } else {
+            (theme.status_warning, format!("{} {} {}", self.text("validation"), issues, self.text("issues")))
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(icon("icons/check-circle.svg", color, 13.0))
+            .child(caption_text(theme, label))
+            .into_any_element()
     }
 
     fn export_drawer(&mut self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -471,6 +563,7 @@ impl LyricsGeneratorApp {
             ))
             .child(section_title(theme, self.text("artifacts")))
             .child(artifact_list)
+            .child(self.validation_summary(theme))
             .child(button_with_handler(
                 theme,
                 self.text("export-to"),
@@ -553,4 +646,10 @@ pub(crate) fn section_kind_label(kind: &SectionKind) -> &'static str {
         SectionKind::Outro => "Outro",
         SectionKind::Unknown => "Section",
     }
+}
+
+pub(crate) fn format_time(seconds: f64) -> String {
+    let minutes = (seconds / 60.0).floor() as u64;
+    let remaining = seconds - minutes as f64 * 60.0;
+    format!("{}:{:04.1}", minutes, remaining)
 }
