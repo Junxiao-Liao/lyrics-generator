@@ -86,7 +86,7 @@ jobs:
           mkdir -p portable-staging/lyrics-generator-portable
           cp target/release/lyrics-generator portable-staging/lyrics-generator-portable/
           touch portable-staging/lyrics-generator-portable/portable
-          tar -czf "dist/final/lyrics-generator-${{ steps.meta.outputs.version }}-${{ runner.os }}-x64-portable.tar.gz" -C portable-staging lyrics-generator-portable
+          tar -czf "dist/final/lyrics-generator-${{ steps.meta.outputs.version }}-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)-portable.tar.gz" -C portable-staging lyrics-generator-portable
       - name: Package portable archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
