@@ -33,6 +33,7 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
+    mask_display: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -66,6 +67,7 @@ impl TextInput {
             focus_handle: cx.focus_handle(),
             content: content.to_string().into(),
             placeholder: placeholder.to_string().into(),
+            mask_display: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -73,6 +75,12 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
         }
+    }
+
+    pub fn new_masked(cx: &mut Context<Self>, content: &str, placeholder: &str) -> Self {
+        let mut input = Self::new(cx, content, placeholder);
+        input.mask_display = true;
+        input
     }
 
     pub fn content(&self) -> String {
@@ -480,6 +488,8 @@ impl Element for TextElement {
 
         let (display_text, text_color) = if content.is_empty() {
             (input.placeholder.clone(), hsla(0., 0., 0., 0.2))
+        } else if input.mask_display {
+            ("*".repeat(content.len()).into(), style.color)
         } else {
             (content, style.color)
         };

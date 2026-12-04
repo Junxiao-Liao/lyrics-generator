@@ -4,11 +4,11 @@ use gpui::{
 };
 use lyrics_core::job::PipelineStage;
 use lyrics_core::lyrics::{phoneme_for_syllable, split_syllables, AlignedSyllable};
-use lyrics_core::model::{ModelPackage, ModelRole, RuntimeFamily};
+use lyrics_core::model::{CloudApiModelConfig, ModelPackage, ModelRole, RuntimeFamily};
 use lyrics_core::pipeline::{enhanced_lrc, singing_metadata, standard_lrc, RhythmDensity};
 use lyrics_model_hub::api::HuggingFaceClient;
 use lyrics_model_hub::catalog::curated_model_catalog;
-use lyrics_model_hub::discovery::search_model_packages;
+use lyrics_model_hub::discovery::{search_cloud_model_packages, search_model_packages};
 use lyrics_model_hub::download::{DownloadHandle, DownloadManager, DownloadState};
 use lyrics_project::localization::{translate, UiLanguage};
 use lyrics_project::project_file::{load_project, save_project, Project};
@@ -26,6 +26,55 @@ enum AppTab {
     Render,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloudProviderPreset {
+    Custom,
+    HuggingFace,
+    OpenAi,
+    OpenRouter,
+    Groq,
+    Together,
+    DeepSeek,
+}
+
+impl CloudProviderPreset {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Custom => "Custom",
+            Self::HuggingFace => "Hugging Face",
+            Self::OpenAi => "OpenAI",
+            Self::OpenRouter => "OpenRouter",
+            Self::Groq => "Groq",
+            Self::Together => "Together",
+            Self::DeepSeek => "DeepSeek",
+        }
+    }
+
+    fn default_base_url(self) -> &'static str {
+        match self {
+            Self::Custom => "",
+            Self::HuggingFace => "https://router.huggingface.co/v1",
+            Self::OpenAi => "https://api.openai.com/v1",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::Groq => "https://api.groq.com/openai/v1",
+            Self::Together => "https://api.together.xyz/v1",
+            Self::DeepSeek => "https://api.deepseek.com/v1",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Custom => Self::HuggingFace,
+            Self::HuggingFace => Self::OpenAi,
+            Self::OpenAi => Self::OpenRouter,
+            Self::OpenRouter => Self::Groq,
+            Self::Groq => Self::Together,
+            Self::Together => Self::DeepSeek,
+            Self::DeepSeek => Self::Custom,
+        }
+    }
+}
+
 pub struct LyricsGeneratorApp {
     project: Option<Project>,
     project_path: Option<PathBuf>,
@@ -35,6 +84,10 @@ pub struct LyricsGeneratorApp {
     theme_input: Entity<TextInput>,
     lyric_edit_input: Entity<TextInput>,
     model_search_input: Entity<TextInput>,
+    cloud_endpoint_input: Entity<TextInput>,
+    cloud_model_input: Entity<TextInput>,
+    cloud_api_key_input: Entity<TextInput>,
+    cloud_provider_preset: CloudProviderPreset,
     selected_line: Option<usize>,
     job_events: Option<Receiver<JobEvent>>,
     job_running: bool,
@@ -53,6 +106,9 @@ impl LyricsGeneratorApp {
         theme_input: Entity<TextInput>,
         lyric_edit_input: Entity<TextInput>,
         model_search_input: Entity<TextInput>,
+        cloud_endpoint_input: Entity<TextInput>,
+        cloud_model_input: Entity<TextInput>,
+        cloud_api_key_input: Entity<TextInput>,
     ) -> Self {
         Self {
             project: None,
@@ -63,6 +119,10 @@ impl LyricsGeneratorApp {
             theme_input,
             lyric_edit_input,
             model_search_input,
+            cloud_endpoint_input,
+            cloud_model_input,
+            cloud_api_key_input,
+            cloud_provider_preset: CloudProviderPreset::HuggingFace,
             selected_line: None,
             job_events: None,
             job_running: false,
@@ -135,6 +195,7 @@ impl LyricsGeneratorApp {
         if let Some(path) = path {
             match load_project(&path) {
                 Ok(project) => {
+                    let cloud_config = project.preferences.cloud_lyric_model.clone();
                     if let Some(generated) = &project.generated {
                         self.output = None;
                         self.selected_line = None;
@@ -144,11 +205,109 @@ impl LyricsGeneratorApp {
                     }
                     self.project = Some(project);
                     self.project_path = Some(path);
+                    self.populate_cloud_inputs(cloud_config, cx);
                 }
                 Err(error) => self.status_message = error.to_string(),
             }
             cx.notify();
         }
+    }
+
+    fn populate_cloud_inputs(
+        &mut self,
+        config: Option<CloudApiModelConfig>,
+        cx: &mut Context<Self>,
+    ) {
+        let endpoint = config
+            .as_ref()
+            .map(|config| config.base_url.clone())
+            .unwrap_or_default();
+        let model = config
+            .as_ref()
+            .map(|config| config.model.clone())
+            .unwrap_or_default();
+        self.cloud_provider_preset = infer_cloud_provider_preset(&endpoint);
+        self.cloud_endpoint_input
+            .update(cx, |input, _cx| input.set_content(&endpoint));
+        self.cloud_model_input
+            .update(cx, |input, _cx| input.set_content(&model));
+        self.cloud_api_key_input
+            .update(cx, |input, _cx| input.set_content(""));
+    }
+
+    fn cycle_cloud_provider_preset(&mut self, cx: &mut Context<Self>) {
+        self.cloud_provider_preset = self.cloud_provider_preset.next();
+        let base_url = self.cloud_provider_preset.default_base_url();
+        if !base_url.is_empty() {
+            self.cloud_endpoint_input
+                .update(cx, |input, _cx| input.set_content(base_url));
+        }
+        self.download_message = format!(
+            "Cloud provider preset: {}",
+            self.cloud_provider_preset.label()
+        );
+        cx.notify();
+    }
+
+    fn apply_cloud_settings(&mut self, cx: &mut Context<Self>) {
+        let endpoint = self.cloud_endpoint_input.read(cx).content();
+        let model = self.cloud_model_input.read(cx).content();
+        let api_key = self.cloud_api_key_input.read(cx).content();
+        let Some(project) = self.project.as_mut() else {
+            self.download_message = self.text("no-project").to_string();
+            cx.notify();
+            return;
+        };
+        if endpoint.trim().is_empty() || model.trim().is_empty() {
+            self.download_message = "Cloud endpoint and model are required".to_string();
+            cx.notify();
+            return;
+        }
+        let mut config = project
+            .preferences
+            .cloud_lyric_model
+            .clone()
+            .unwrap_or_default();
+        config.enabled = true;
+        config.base_url = endpoint.trim().to_string();
+        config.model = model.trim().to_string();
+        config.api_key = if api_key.trim().is_empty() {
+            None
+        } else {
+            Some(api_key.trim().to_string())
+        };
+        self.cloud_provider_preset = infer_cloud_provider_preset(&config.base_url);
+        project.preferences.cloud_lyric_model = Some(config);
+        self.download_message = format!("Cloud lyric API enabled: {}", model.trim());
+        cx.notify();
+    }
+
+    fn disable_cloud_api(&mut self, cx: &mut Context<Self>) {
+        if let Some(config) = self
+            .project
+            .as_mut()
+            .and_then(|project| project.preferences.cloud_lyric_model.as_mut())
+        {
+            config.enabled = false;
+            config.api_key = None;
+        }
+        self.download_message = "Cloud lyric API disabled".to_string();
+        cx.notify();
+    }
+
+    fn use_hugging_face_cloud_model(&mut self, package: ModelPackage, cx: &mut Context<Self>) {
+        self.cloud_provider_preset = CloudProviderPreset::HuggingFace;
+        self.cloud_endpoint_input.update(cx, |input, _cx| {
+            input.set_content(CloudProviderPreset::HuggingFace.default_base_url())
+        });
+        self.cloud_model_input.update(cx, |input, _cx| {
+            input.set_content(&package.repository)
+        });
+        self.download_message = format!(
+            "Cloud model set to {}; enter a Hugging Face token and enable the API",
+            package.repository
+        );
+        cx.notify();
     }
 
     fn start_generation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -287,6 +446,19 @@ impl LyricsGeneratorApp {
 
 
     fn start_model_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_model_search_with_mode(window, cx, false);
+    }
+
+    fn start_cloud_model_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_model_search_with_mode(window, cx, true);
+    }
+
+    fn start_model_search_with_mode(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        cloud_only: bool,
+    ) {
         if self.search_running {
             return;
         }
@@ -299,13 +471,23 @@ impl LyricsGeneratorApp {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let result = HuggingFaceClient::new(None)
-                .and_then(|client| search_model_packages(&client, &query, 20))
+                .and_then(|client| {
+                    if cloud_only {
+                        search_cloud_model_packages(&client, &query, 20)
+                    } else {
+                        search_model_packages(&client, &query, 20)
+                    }
+                })
                 .map_err(|error| error.to_string());
             let _ = sender.send(result);
         });
         self.search_events = Some(receiver);
         self.search_running = true;
-        self.download_message = "Searching Hugging Face".to_string();
+        self.download_message = if cloud_only {
+            "Searching Hugging Face cloud models".to_string()
+        } else {
+            "Searching Hugging Face".to_string()
+        };
         cx.on_next_frame(window, |this, window, cx| this.poll_model_search(window, cx));
         cx.notify();
     }
@@ -589,10 +771,30 @@ impl LyricsGeneratorApp {
     }
 
     fn models_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let cloud_status = match self
+            .project
+            .as_ref()
+            .and_then(|project| project.preferences.cloud_lyric_model.as_ref())
+        {
+            Some(config) if config.enabled => format!(
+                "{}: {} ({})",
+                self.text("cloud-enabled"),
+                config.model,
+                config.base_url
+            ),
+            Some(config) => format!(
+                "{}: {} ({})",
+                self.text("cloud-configured-disabled"),
+                config.model,
+                config.base_url
+            ),
+            None => self.text("cloud-disabled").to_string(),
+        };
         let mut list = div().flex().flex_col().gap_3();
         for package in &self.catalog {
             let package_for_click = package.clone();
             let package_for_select = package_for_click.clone();
+            let package_for_cloud = package_for_click.clone();
             list = list.child(
                 div()
                     .flex()
@@ -621,6 +823,13 @@ impl LyricsGeneratorApp {
                         cx.listener(move |this, _, _, cx| {
                             this.select_lyric_model(package_for_select.clone(), cx)
                         }),
+                    ))
+                    .child(button_with_id(
+                        format!("cloud-{}", package.repository).into(),
+                        self.text("use-cloud-api").into(),
+                        cx.listener(move |this, _, _, cx| {
+                            this.use_hugging_face_cloud_model(package_for_cloud.clone(), cx)
+                        }),
                     )),
             );
         }
@@ -628,6 +837,7 @@ impl LyricsGeneratorApp {
         for package in self.search_results.clone() {
             let package_for_click = package.clone();
             let package_for_select = package_for_click.clone();
+            let package_for_cloud = package_for_click.clone();
             results = results.child(
                 div()
                     .flex()
@@ -657,6 +867,13 @@ impl LyricsGeneratorApp {
                         cx.listener(move |this, _, _, cx| {
                             this.select_lyric_model(package_for_select.clone(), cx)
                         }),
+                    ))
+                    .child(button_with_id(
+                        format!("cloud-search-{}", package.repository).into(),
+                        self.text("use-cloud-api").into(),
+                        cx.listener(move |this, _, _, cx| {
+                            this.use_hugging_face_cloud_model(package_for_cloud.clone(), cx)
+                        }),
                     )),
             );
         }
@@ -665,12 +882,61 @@ impl LyricsGeneratorApp {
             .flex_col()
             .gap_3()
             .child(section_title(self.text("models")))
-            .child(label("Search Hugging Face"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(rgb(0x1e2d3a))
+                    .child(section_title(self.text("cloud-api")))
+                    .child(label(self.text("cloud-privacy")))
+                    .child(button_with_handler(
+                        format!(
+                            "{}: {}",
+                            self.text("cloud-provider"),
+                            self.cloud_provider_preset.label()
+                        ),
+                        cx.listener(|this, _, _, cx| this.cycle_cloud_provider_preset(cx)),
+                    ))
+                    .child(label(self.text("cloud-endpoint")))
+                    .child(self.cloud_endpoint_input.clone())
+                    .child(label(self.text("cloud-model")))
+                    .child(self.cloud_model_input.clone())
+                    .child(label(self.text("cloud-api-key")))
+                    .child(self.cloud_api_key_input.clone())
+                    .child(label(self.text("cloud-key-storage")))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(button_with_handler(
+                                self.text("enable-cloud-api"),
+                                cx.listener(|this, _, _, cx| this.apply_cloud_settings(cx)),
+                            ))
+                            .child(button_with_handler(
+                                self.text("disable-cloud-api"),
+                                cx.listener(|this, _, _, cx| this.disable_cloud_api(cx)),
+                            )),
+                    )
+                    .child(label(cloud_status)),
+            )
+            .child(label(self.text("search-hugging-face")))
             .child(self.model_search_input.clone())
-            .child(button_with_handler(
-                "Search models",
-                cx.listener(|this, _, window, cx| this.start_model_search(window, cx)),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(button_with_handler(
+                        self.text("search-models"),
+                        cx.listener(|this, _, window, cx| this.start_model_search(window, cx)),
+                    ))
+                    .child(button_with_handler(
+                        self.text("search-cloud-models"),
+                        cx.listener(|this, _, window, cx| this.start_cloud_model_search(window, cx)),
+                    )),
+            )
             .child(results)
             .child(label("Curated compatible packages"))
             .child(list)
@@ -846,6 +1112,24 @@ fn stage_name(stage: &PipelineStage) -> &'static str {
         PipelineStage::Mix => "mix",
         PipelineStage::Export => "export",
     }
+}
+
+fn infer_cloud_provider_preset(base_url: &str) -> CloudProviderPreset {
+    let normalized = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return CloudProviderPreset::Custom;
+    }
+    [
+        CloudProviderPreset::HuggingFace,
+        CloudProviderPreset::OpenAi,
+        CloudProviderPreset::OpenRouter,
+        CloudProviderPreset::Groq,
+        CloudProviderPreset::Together,
+        CloudProviderPreset::DeepSeek,
+    ]
+    .into_iter()
+    .find(|preset| normalized == preset.default_base_url())
+    .unwrap_or(CloudProviderPreset::Custom)
 }
 
 fn lyric_language_name(project: Option<&Project>) -> &'static str {
