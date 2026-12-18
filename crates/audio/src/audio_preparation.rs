@@ -56,7 +56,11 @@ pub fn prepare_audio_for_upload(
         .and_then(|extension| extension.to_str())
         .map(|extension| extension.to_ascii_lowercase())
         .unwrap_or_default();
-    if source_size <= inline_limit && protocol_supports_extension(protocol, &extension) {
+    let gemini_file_upload_supports_large_source =
+        matches!(protocol, AudioApiProtocol::GoogleGeminiNative);
+    if (source_size <= inline_limit || gemini_file_upload_supports_large_source)
+        && protocol_supports_extension(protocol, &extension)
+    {
         let bytes = std::fs::read(source_path)
             .with_context(|| format!("failed to read audio file {}", source_path.display()))?;
         return Ok(PreparedAudio {
@@ -76,10 +80,15 @@ pub fn prepare_audio_for_upload(
             temporary_path: None,
         });
     }
-    transcode_for_upload(source_path, temp_audio_dir)
+    transcode_for_upload(source_path, protocol, inline_limit, temp_audio_dir)
 }
 
-fn transcode_for_upload(source_path: &Path, temp_audio_dir: &Path) -> Result<PreparedAudio> {
+fn transcode_for_upload(
+    source_path: &Path,
+    protocol: AudioApiProtocol,
+    inline_limit: usize,
+    temp_audio_dir: &Path,
+) -> Result<PreparedAudio> {
     std::fs::create_dir_all(temp_audio_dir).with_context(|| {
         format!(
             "failed to create temporary audio directory {}",
@@ -90,8 +99,25 @@ fn transcode_for_upload(source_path: &Path, temp_audio_dir: &Path) -> Result<Pre
     let temporary_path = temp_audio_dir.join(file_name);
     let prepared_bytes = (|| {
         decode_audio_to_mono_wav(source_path, &temporary_path, 16_000)?;
-        std::fs::read(&temporary_path)
-            .with_context(|| format!("failed to read prepared audio {}", temporary_path.display()))
+        let mut bytes = std::fs::read(&temporary_path).with_context(|| {
+            format!("failed to read prepared audio {}", temporary_path.display())
+        })?;
+        if matches!(protocol, AudioApiProtocol::OpenAiCompatibleChatAudio)
+            && bytes.len() > inline_limit
+        {
+            decode_audio_to_mono_wav(source_path, &temporary_path, 8_000)?;
+            bytes = std::fs::read(&temporary_path).with_context(|| {
+                format!("failed to read prepared audio {}", temporary_path.display())
+            })?;
+        }
+        if bytes.len() > inline_limit && !matches!(protocol, AudioApiProtocol::GoogleGeminiNative) {
+            bail!(
+                "prepared audio is {} MiB, exceeding the {} MiB inline upload limit; use a Gemini profile with file upload support or a transcription API profile for long tracks",
+                bytes.len() / (1024 * 1024),
+                inline_limit / (1024 * 1024)
+            );
+        }
+        Ok(bytes)
     })();
     let bytes = match prepared_bytes {
         Ok(bytes) => bytes,

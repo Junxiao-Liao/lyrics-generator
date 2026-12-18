@@ -8,9 +8,9 @@ use lofty::id3::v2::{
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag, TagExt, TagType};
 use lofty::TextEncoding;
-use lyrics_core::output_file_naming::render_output_file_name;
+use lyrics_core::output_file_naming::{render_output_file_name, render_output_file_stem};
 use lyrics_core::song_metadata::{AudioFileFormat, SongMetadata};
-use lyrics_core::song_queue::{EmbeddingOutputMode, EmbeddingPreferences};
+use lyrics_core::song_queue::{AudioEmbeddingTarget, ExportPreferences};
 use lyrics_core::synced_lyrics::{format_lrc, SyncedLyrics};
 use lyrics_storage::atomic_file::{
     replace_file_atomically, temporary_neighbor_path, write_bytes_atomically,
@@ -20,21 +20,69 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[derive(Clone, Debug)]
-pub struct LyricEmbeddingResult {
-    pub embedded_path: PathBuf,
+pub struct LyricExportResult {
+    pub embedded_audio_path: Option<PathBuf>,
     pub backup_path: Option<PathBuf>,
     pub lrc_path: Option<PathBuf>,
 }
 
-pub fn embed_synced_lyrics(
+pub fn export_song_lyrics(
     source_path: &Path,
     metadata: &SongMetadata,
     lyrics: &SyncedLyrics,
-    preferences: &EmbeddingPreferences,
-) -> Result<LyricEmbeddingResult> {
+    preferences: &ExportPreferences,
+) -> Result<LyricExportResult> {
+    preferences
+        .validate()
+        .map_err(|message| anyhow::anyhow!(message))?;
     if lyrics.lines.is_empty() {
-        bail!("cannot embed an empty lyric set");
+        bail!("cannot export an empty lyric set");
     }
+    let backup_path = if preferences.embed_into_audio
+        && matches!(
+            preferences.audio_embedding_target,
+            AudioEmbeddingTarget::EmbedInPlace
+        )
+        && preferences.create_backup_before_in_place_edit
+    {
+        Some(create_backup(source_path)?)
+    } else {
+        None
+    };
+    let embedded_audio_path = if preferences.embed_into_audio {
+        Some(embed_into_audio_target(
+            source_path,
+            metadata,
+            lyrics,
+            preferences,
+        )?)
+    } else {
+        None
+    };
+    let lrc_path = if preferences.write_lrc_files {
+        Some(write_lrc_sidecar(
+            source_path,
+            metadata,
+            lyrics,
+            preferences,
+            embedded_audio_path.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    Ok(LyricExportResult {
+        embedded_audio_path,
+        backup_path,
+        lrc_path,
+    })
+}
+
+fn embed_into_audio_target(
+    source_path: &Path,
+    metadata: &SongMetadata,
+    lyrics: &SyncedLyrics,
+    preferences: &ExportPreferences,
+) -> Result<PathBuf> {
     if !AudioFileFormat::from_path(source_path).supports_tag_embedding() {
         bail!(
             "{} does not support standard embedded lyric tags",
@@ -42,15 +90,8 @@ pub fn embed_synced_lyrics(
         );
     }
     let target_path = embedding_target_path(source_path, metadata, preferences)?;
-    let backup_path = if matches!(preferences.output_mode, EmbeddingOutputMode::EmbedInPlace)
-        && preferences.create_backup_before_in_place_edit
-    {
-        Some(create_backup(source_path)?)
-    } else {
-        None
-    };
     let temporary_path = temporary_neighbor_path(&target_path, "lyrics");
-    let result = (|| -> Result<LyricEmbeddingResult> {
+    let result = (|| -> Result<PathBuf> {
         std::fs::copy(source_path, &temporary_path).with_context(|| {
             format!(
                 "failed to copy {} to staging file {}",
@@ -61,23 +102,37 @@ pub fn embed_synced_lyrics(
         write_lyrics_to_file(&temporary_path, source_path, lyrics)?;
         crate::audio_integrity::verify_embedding_integrity(source_path, &temporary_path, lyrics)?;
         replace_file_atomically(&temporary_path, &target_path)?;
-        let lrc_path = if preferences.also_write_lrc_sidecar {
-            let path = target_path.with_extension("lrc");
-            write_bytes_atomically(path.as_path(), format_lrc(lyrics, None).as_bytes())?;
-            Some(path)
-        } else {
-            None
-        };
-        Ok(LyricEmbeddingResult {
-            embedded_path: target_path,
-            backup_path,
-            lrc_path,
-        })
+        Ok(target_path.clone())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary_path);
     }
     result
+}
+
+fn write_lrc_sidecar(
+    source_path: &Path,
+    metadata: &SongMetadata,
+    lyrics: &SyncedLyrics,
+    preferences: &ExportPreferences,
+    embedded_audio_path: Option<&Path>,
+) -> Result<PathBuf> {
+    let path = if preferences.embed_into_audio {
+        embedded_audio_path
+            .context("embedded audio path missing for sidecar export")?
+            .with_extension("lrc")
+    } else if let Some(directory) = &preferences.output_directory {
+        std::fs::create_dir_all(directory).with_context(|| {
+            format!("failed to create output directory {}", directory.display())
+        })?;
+        let stem =
+            render_output_file_stem(&preferences.output_file_name_pattern, metadata, source_path);
+        unique_output_path(directory.join(format!("{stem}.lrc")))
+    } else {
+        source_path.with_extension("lrc")
+    };
+    write_bytes_atomically(path.as_path(), format_lrc(lyrics, None).as_bytes())?;
+    Ok(path)
 }
 
 fn write_lyrics_to_file(
@@ -164,11 +219,11 @@ fn synchronized_text_frame(lyrics: &SyncedLyrics) -> Result<SynchronizedTextFram
 fn embedding_target_path(
     source_path: &Path,
     metadata: &SongMetadata,
-    preferences: &EmbeddingPreferences,
+    preferences: &ExportPreferences,
 ) -> Result<PathBuf> {
-    match preferences.output_mode {
-        EmbeddingOutputMode::EmbedInPlace => Ok(source_path.to_path_buf()),
-        EmbeddingOutputMode::WriteCopyToDirectory => {
+    match preferences.audio_embedding_target {
+        AudioEmbeddingTarget::EmbedInPlace => Ok(source_path.to_path_buf()),
+        AudioEmbeddingTarget::WriteCopyToDirectory => {
             let directory = preferences
                 .output_directory
                 .as_ref()
