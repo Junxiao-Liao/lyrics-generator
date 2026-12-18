@@ -252,12 +252,15 @@ fn write_secret_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     write_result
 }
 
+#[cfg(unix)]
 fn restrict_owner_permissions(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to secure permissions on {}", path.display()))?;
-    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to secure permissions on {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_owner_permissions(_path: &Path) -> Result<()> {
     Ok(())
 }
