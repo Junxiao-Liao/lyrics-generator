@@ -64,6 +64,7 @@ pub enum SongQueueStatus {
     Queued,
     PreparingAudio,
     WaitingForModel,
+    Thinking,
     StreamingLyrics,
     RefiningLyrics,
     ReadyForReview,
@@ -80,6 +81,7 @@ impl SongQueueStatus {
             Self::Queued
                 | Self::PreparingAudio
                 | Self::WaitingForModel
+                | Self::Thinking
                 | Self::StreamingLyrics
                 | Self::RefiningLyrics
                 | Self::Exporting
@@ -89,9 +91,48 @@ impl SongQueueStatus {
     pub fn is_generation_active(&self) -> bool {
         matches!(
             self,
-            Self::Queued | Self::PreparingAudio | Self::WaitingForModel | Self::StreamingLyrics
+            Self::Queued
+                | Self::PreparingAudio
+                | Self::WaitingForModel
+                | Self::Thinking
+                | Self::StreamingLyrics
         )
     }
+
+    pub fn is_actively_generating(&self) -> bool {
+        matches!(
+            self,
+            Self::PreparingAudio | Self::WaitingForModel | Self::Thinking | Self::StreamingLyrics
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SongGenerationHints {
+    pub language_hint: String,
+    pub include_track_metadata: bool,
+    pub reference_lyrics: Option<String>,
+}
+
+impl SongGenerationHints {
+    pub fn has_any_hint(&self) -> bool {
+        !self.language_hint.trim().is_empty()
+            || self.include_track_metadata
+            || self
+                .reference_lyrics
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationDiagnostics {
+    pub prepared_format: String,
+    pub prepared_size_bytes: usize,
+    pub prepared_sample_rate_hz: Option<u32>,
+    pub passed_through_original: bool,
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +144,9 @@ pub struct SongQueueItem {
     pub existing_embedded_lyrics: Option<String>,
     pub status: SongQueueStatus,
     pub streamed_output: String,
+    pub streamed_reasoning: String,
+    pub generation_hints: SongGenerationHints,
+    pub generation_diagnostics: Option<GenerationDiagnostics>,
     pub generated_lyrics: Option<SyncedLyrics>,
     pub undo_history: Vec<SyncedLyrics>,
     pub redo_history: Vec<SyncedLyrics>,
@@ -125,6 +169,9 @@ impl SongQueueItem {
             existing_embedded_lyrics: None,
             status: SongQueueStatus::Queued,
             streamed_output: String::new(),
+            streamed_reasoning: String::new(),
+            generation_hints: SongGenerationHints::default(),
+            generation_diagnostics: None,
             generated_lyrics: None,
             undo_history: Vec::new(),
             redo_history: Vec::new(),

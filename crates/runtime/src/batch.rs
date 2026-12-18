@@ -1,10 +1,12 @@
 use crate::api_keys::ResolvedApiKey;
-use crate::audio_api::{transcribe_audio, StreamChunkHandler};
+use crate::audio_api::{transcribe_audio, StreamEvent, StreamEventHandler};
 use anyhow::{Context, Result};
-use lyrics_audio::audio_preparation::prepare_audio_for_upload;
+use lyrics_audio::audio_preparation::{prepare_audio_for_upload, PreparedAudio};
 use lyrics_audio::lyric_embedding::{export_song_lyrics, LyricExportResult};
 use lyrics_core::api_provider::ApiProviderProfile;
-use lyrics_core::song_queue::{ExportPreferences, SongQueueItem, SongQueueStatus};
+use lyrics_core::song_queue::{
+    ExportPreferences, GenerationDiagnostics, SongQueueItem, SongQueueStatus,
+};
 use lyrics_core::synced_lyrics::SyncedLyrics;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -24,6 +26,14 @@ pub enum BatchEvent {
     TranscriptionStreamChunk {
         song_id: Uuid,
         chunk: String,
+    },
+    TranscriptionReasoningChunk {
+        song_id: Uuid,
+        chunk: String,
+    },
+    GenerationDiagnosticsUpdated {
+        song_id: Uuid,
+        diagnostics: GenerationDiagnostics,
     },
     TranscriptionFinished {
         song_id: Uuid,
@@ -280,20 +290,30 @@ fn process_generation_job(
             message: "Waiting for model".to_string(),
         },
     );
-    let mut stream_forwarder = StreamChunkForwarder::new(job.item.id, sender.clone());
-    let lyrics = {
-        let mut chunk_callback = |chunk: &str| stream_forwarder.push_chunk(chunk);
-        let chunk_callback: &mut StreamChunkHandler<'_> = &mut chunk_callback;
-        let result = transcribe_audio(
+    let diagnostics = generation_diagnostics_for_prepared_audio(&prepared_audio);
+    send_event(
+        sender,
+        BatchEvent::GenerationDiagnosticsUpdated {
+            song_id: job.item.id,
+            diagnostics: diagnostics.clone(),
+        },
+    );
+    let mut stream_forwarder = StreamEventForwarder::new(job.item.id, sender.clone(), diagnostics);
+    let result = {
+        let mut event_callback = |event: StreamEvent<'_>| stream_forwarder.push_event(event);
+        let event_callback: &mut StreamEventHandler<'_> = &mut event_callback;
+        transcribe_audio(
             profile,
             api_key,
             &prepared_audio,
+            Some(&job.item.generation_hints),
+            Some(&job.item.metadata),
             Some(job.cancellation.as_ref()),
-            Some(chunk_callback),
-        );
-        stream_forwarder.flush();
-        result.context("audio model transcription failed")?
+            Some(event_callback),
+        )
     };
+    stream_forwarder.flush();
+    let lyrics = result.context("audio model transcription failed")?;
     ensure_not_cancelled(job, batch_cancelled)?;
     send_event(
         sender,
@@ -474,30 +494,85 @@ fn handle_job_result(
     }
 }
 
-struct StreamChunkForwarder {
+fn generation_diagnostics_for_prepared_audio(
+    prepared_audio: &PreparedAudio,
+) -> GenerationDiagnostics {
+    GenerationDiagnostics {
+        prepared_format: prepared_audio.file_extension.clone(),
+        prepared_size_bytes: prepared_audio.bytes.len(),
+        prepared_sample_rate_hz: prepared_audio.sample_rate_hz,
+        passed_through_original: prepared_audio.passed_through_original,
+        finish_reason: None,
+    }
+}
+
+struct StreamEventForwarder {
     song_id: Uuid,
     sender: async_channel::Sender<BatchEvent>,
-    buffered_chunk: String,
+    buffered_reasoning: String,
+    buffered_content: String,
+    diagnostics: GenerationDiagnostics,
     last_flush: Instant,
+    thinking_status_sent: bool,
     streaming_status_sent: bool,
 }
 
-impl StreamChunkForwarder {
-    fn new(song_id: Uuid, sender: async_channel::Sender<BatchEvent>) -> Self {
+impl StreamEventForwarder {
+    fn new(
+        song_id: Uuid,
+        sender: async_channel::Sender<BatchEvent>,
+        diagnostics: GenerationDiagnostics,
+    ) -> Self {
         Self {
             song_id,
             sender,
-            buffered_chunk: String::new(),
+            buffered_reasoning: String::new(),
+            buffered_content: String::new(),
+            diagnostics,
             last_flush: Instant::now(),
+            thinking_status_sent: false,
             streaming_status_sent: false,
         }
     }
 
-    fn push_chunk(&mut self, chunk: &str) {
+    fn push_event(&mut self, event: StreamEvent<'_>) {
+        match event {
+            StreamEvent::Reasoning(chunk) => self.push_reasoning_chunk(chunk),
+            StreamEvent::Content(chunk) => self.push_content_chunk(chunk),
+            StreamEvent::FinishReason(reason) => self.record_finish_reason(reason),
+        }
+    }
+
+    fn push_reasoning_chunk(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        if !self.thinking_status_sent && !self.streaming_status_sent {
+            self.thinking_status_sent = true;
+            send_event(
+                &self.sender,
+                BatchEvent::JobStatus {
+                    song_id: self.song_id,
+                    status: SongQueueStatus::Thinking,
+                    message: "Thinking".to_string(),
+                },
+            );
+        }
+        self.buffered_reasoning.push_str(chunk);
+        if self.buffered_reasoning.len() >= 256
+            || self.buffered_reasoning.contains('\n')
+            || self.last_flush.elapsed() >= Duration::from_millis(40)
+        {
+            self.flush_reasoning();
+        }
+    }
+
+    fn push_content_chunk(&mut self, chunk: &str) {
         if chunk.is_empty() {
             return;
         }
         if !self.streaming_status_sent {
+            self.flush_reasoning();
             self.streaming_status_sent = true;
             send_event(
                 &self.sender,
@@ -508,20 +583,55 @@ impl StreamChunkForwarder {
                 },
             );
         }
-        self.buffered_chunk.push_str(chunk);
-        if self.buffered_chunk.len() >= 256
-            || self.buffered_chunk.contains('\n')
+        self.buffered_content.push_str(chunk);
+        if self.buffered_content.len() >= 256
+            || self.buffered_content.contains('\n')
             || self.last_flush.elapsed() >= Duration::from_millis(40)
         {
-            self.flush();
+            self.flush_content();
         }
     }
 
-    fn flush(&mut self) {
-        if self.buffered_chunk.is_empty() {
+    fn record_finish_reason(&mut self, reason: &str) {
+        if reason.trim().is_empty() {
             return;
         }
-        let chunk = std::mem::take(&mut self.buffered_chunk);
+        self.flush();
+        self.diagnostics.finish_reason = Some(reason.to_string());
+        send_event(
+            &self.sender,
+            BatchEvent::GenerationDiagnosticsUpdated {
+                song_id: self.song_id,
+                diagnostics: self.diagnostics.clone(),
+            },
+        );
+    }
+
+    fn flush(&mut self) {
+        self.flush_reasoning();
+        self.flush_content();
+    }
+
+    fn flush_reasoning(&mut self) {
+        if self.buffered_reasoning.is_empty() {
+            return;
+        }
+        let chunk = std::mem::take(&mut self.buffered_reasoning);
+        self.last_flush = Instant::now();
+        send_event(
+            &self.sender,
+            BatchEvent::TranscriptionReasoningChunk {
+                song_id: self.song_id,
+                chunk,
+            },
+        );
+    }
+
+    fn flush_content(&mut self) {
+        if self.buffered_content.is_empty() {
+            return;
+        }
+        let chunk = std::mem::take(&mut self.buffered_content);
         self.last_flush = Instant::now();
         send_event(
             &self.sender,

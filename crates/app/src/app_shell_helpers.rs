@@ -4,7 +4,7 @@ use crate::ui_controls::{
     body_text, button_with_handler, caption_text, chip_with_handler, section_title,
     truncate_middle_for_width, ButtonTone,
 };
-use crate::workspace::queue_status_label;
+use crate::workspace::{active_batch_phase_key, queue_status_label};
 use gpui::{div, img, prelude::*, px, AnyElement, Context, MouseButton};
 use lyrics_core::song_queue::SongQueueStatus;
 
@@ -43,7 +43,9 @@ impl LyricsGeneratorApp {
                     song.status,
                     lyrics_core::song_queue::SongQueueStatus::PreparingAudio
                         | lyrics_core::song_queue::SongQueueStatus::WaitingForModel
+                        | lyrics_core::song_queue::SongQueueStatus::Thinking
                         | lyrics_core::song_queue::SongQueueStatus::StreamingLyrics
+                        | lyrics_core::song_queue::SongQueueStatus::Exporting
                 )
             })
             .count();
@@ -56,12 +58,27 @@ impl LyricsGeneratorApp {
                     lyrics_core::song_queue::SongQueueStatus::Queued
                         | lyrics_core::song_queue::SongQueueStatus::PreparingAudio
                         | lyrics_core::song_queue::SongQueueStatus::WaitingForModel
+                        | lyrics_core::song_queue::SongQueueStatus::Thinking
                         | lyrics_core::song_queue::SongQueueStatus::StreamingLyrics
+                        | lyrics_core::song_queue::SongQueueStatus::Exporting
                 )
             })
             .count();
+        let batch_phase_key = active_batch_phase_key(&self.songs);
+        let active_model_label =
+            truncate_middle_for_width(&active_model, if compact { 24 } else { 38 });
+        let batch_activity_label = if batch_active {
+            format!(
+                "{}/{} {}",
+                active_song_count,
+                batch_song_count,
+                self.text(batch_phase_key)
+            )
+        } else {
+            self.text("no-active-batch").to_string()
+        };
         div()
-            .h(px(46.0))
+            .h(px(theme.scaled_bar_height(46.0)))
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -92,6 +109,7 @@ impl LyricsGeneratorApp {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .min_w_0()
                     .flex_shrink(1.0)
                     .overflow_hidden()
                     .when_some(self.update_notice.clone(), |element, notice| {
@@ -103,7 +121,7 @@ impl LyricsGeneratorApp {
                                     this.active_tab = AppTab::Settings;
                                     cx.notify();
                                 }))
-                                .h(px(28.0))
+                                .h(px(theme.scaled_control_height(28.0)))
                                 .px_3()
                                 .flex()
                                 .items_center()
@@ -112,8 +130,15 @@ impl LyricsGeneratorApp {
                                 .text_color(theme.accent_primary)
                                 .text_size(px(theme.scaled_font_size(12.0)))
                                 .max_w(px(150.0))
-                                .truncate()
-                                .child(notice),
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(notice),
+                                ),
                         )
                     })
                     .child(
@@ -124,9 +149,12 @@ impl LyricsGeneratorApp {
                                 this.active_tab = AppTab::ModelsApi;
                                 cx.notify();
                             }))
-                            .h(px(28.0))
+                            .h(px(theme.scaled_control_height(28.0)))
                             .px_3()
-                            .max_w(px(if compact { 180.0 } else { 260.0 }))
+                            .min_w_0()
+                            .flex_shrink(1.0)
+                            .overflow_hidden()
+                            .max_w(px(if compact { 180.0 } else { 280.0 }))
                             .flex()
                             .items_center()
                             .rounded_full()
@@ -139,8 +167,15 @@ impl LyricsGeneratorApp {
                                 theme.status_warning
                             })
                             .text_size(px(theme.scaled_font_size(12.0)))
-                            .truncate()
-                            .child(active_model),
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(active_model_label),
+                            ),
                     )
                     .child(
                         div()
@@ -150,7 +185,7 @@ impl LyricsGeneratorApp {
                                 this.activity_popover_open = !this.activity_popover_open;
                                 cx.notify();
                             }))
-                            .h(px(28.0))
+                            .h(px(theme.scaled_control_height(28.0)))
                             .px_3()
                             .flex()
                             .items_center()
@@ -172,18 +207,16 @@ impl LyricsGeneratorApp {
                                 theme.text_muted
                             })
                             .text_size(px(theme.scaled_font_size(12.0)))
-                            .max_w(px(if compact { 130.0 } else { 180.0 }))
-                            .truncate()
-                            .child(if batch_active {
-                                format!(
-                                    "{}/{} {}",
-                                    active_song_count,
-                                    batch_song_count,
-                                    self.text("streaming-lyrics")
-                                )
-                            } else {
-                                self.text("no-active-batch").to_string()
-                            }),
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(batch_activity_label),
+                            ),
                     ),
             )
             .into_any_element()
@@ -242,6 +275,7 @@ impl LyricsGeneratorApp {
                         SongQueueStatus::Queued
                             | SongQueueStatus::PreparingAudio
                             | SongQueueStatus::WaitingForModel
+                            | SongQueueStatus::Thinking
                             | SongQueueStatus::StreamingLyrics
                     )
                 })
@@ -300,7 +334,7 @@ impl LyricsGeneratorApp {
                 .child(
                     div()
                         .absolute()
-                        .top(px(52.0))
+                        .top(px(theme.scaled_bar_height(46.0) + 6.0))
                         .right(px(12.0))
                         .w(px(380.0))
                         .max_h(px(420.0))
@@ -372,18 +406,21 @@ impl LyricsGeneratorApp {
     pub(crate) fn toast_overlay(
         &mut self,
         theme: Theme,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if self.toasts.is_empty() {
             return None;
         }
         let now = std::time::Instant::now();
-        self.toasts
-            .retain(|toast| now.duration_since(toast.created_at).as_secs() < 8);
+        self.toasts.retain(|toast| {
+            now.duration_since(toast.created_at).as_secs() < toast.kind.auto_dismiss_seconds()
+        });
         let elements = self
             .toasts
             .iter()
+            .take(4)
             .map(|toast| {
+                let toast_id = toast.id;
                 let color = match toast.kind {
                     ToastKind::Info => theme.accent_primary,
                     ToastKind::Success => theme.status_success,
@@ -391,6 +428,7 @@ impl LyricsGeneratorApp {
                     ToastKind::Error => theme.status_error,
                 };
                 div()
+                    .id(("toast-notification", toast_id))
                     .px_3()
                     .py_2()
                     .rounded(px(8.0))
@@ -399,20 +437,58 @@ impl LyricsGeneratorApp {
                     .bg(theme.elevated)
                     .text_color(theme.text_primary)
                     .text_size(px(theme.scaled_font_size(12.0)))
-                    .max_w(px(420.0))
-                    .child(toast.message.clone())
+                    .max_w(px(520.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dismiss_toast(toast_id, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(4.0))
+                            .h(px(theme.scaled_control_height(18.0)))
+                            .rounded_full()
+                            .bg(color),
+                    )
+                    .child(div().flex_1().min_w_0().child(toast.message.clone()))
+                    .child(
+                        div()
+                            .id(("toast-dismiss-button", toast_id))
+                            .w(px(theme.scaled_control_height(22.0)))
+                            .h(px(theme.scaled_control_height(22.0)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .text_color(theme.text_muted)
+                            .hover(|style| style.bg(theme.selected).text_color(theme.text_primary))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.dismiss_toast(toast_id, cx);
+                            }))
+                            .child("×"),
+                    )
                     .into_any_element()
             })
             .collect::<Vec<_>>();
         Some(
             div()
                 .absolute()
-                .right(px(16.0))
-                .bottom(px(16.0))
+                .top(px(theme.scaled_bar_height(46.0) + 8.0))
+                .left_0()
+                .right_0()
                 .flex()
-                .flex_col()
-                .gap_2()
-                .children(elements)
+                .justify_center()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .children(elements),
+                )
                 .into_any_element(),
         )
     }

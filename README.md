@@ -13,7 +13,7 @@ On first launch the app opens **Models & API**. Configure an audio-capable provi
 The Workspace has four steps:
 
 1. **Import** audio files or folders by drag-and-drop or file picker.
-2. **Generate** lyrics while watching model output stream live; stop one song or the whole batch at any time and optionally salvage valid partial lyrics.
+2. **Generate** lyrics while watching model reasoning and output stream live; optionally guide generation with language hints, track metadata, and reference lyrics; stop one song or the whole batch at any time and optionally salvage valid partial lyrics.
 3. **Adjust** lyrics beside synchronized audio playback, edit lines and timestamps, and use streaming follow-up refinement when the model supports it.
 4. **Export** embedded lyrics, `.lrc` files, or both. Embedding can update files in place with atomic writes and optional `.bak` backups, or write copies to a chosen output directory using a configurable filename pattern.
 

@@ -78,6 +78,10 @@ impl Theme {
         size * self.font_scale.max(0.85)
     }
 
+    pub fn scaled_bar_height(&self, size: f32) -> f32 {
+        (size * self.font_scale.clamp(0.85, 1.8)).round()
+    }
+
     pub fn resolve(preference: ThemePreference, appearance: WindowAppearance) -> Self {
         match preference {
             ThemePreference::Dark => Self::dark(),

@@ -57,6 +57,7 @@ impl LyricsGeneratorApp {
                     song.status,
                     SongQueueStatus::PreparingAudio
                         | SongQueueStatus::WaitingForModel
+                        | SongQueueStatus::Thinking
                         | SongQueueStatus::StreamingLyrics
                 )
             })
@@ -99,7 +100,7 @@ impl LyricsGeneratorApp {
             ),
         ];
         div()
-            .h(px(48.0))
+            .h(px(theme.scaled_bar_height(48.0)))
             .flex_shrink(0.0)
             .flex()
             .items_center()
@@ -160,7 +161,7 @@ fn workspace_step_chip(
     let label: SharedString = label.into();
     div()
         .id(SharedString::from(format!("workspace-step-{number}")))
-        .h(px(32.0))
+        .h(px(theme.scaled_control_height(32.0)))
         .px_3()
         .flex()
         .items_center()
@@ -202,8 +203,8 @@ fn workspace_step_chip(
         })
         .child(
             div()
-                .w(px(18.0))
-                .h(px(18.0))
+                .w(px(theme.scaled_control_height(18.0)))
+                .h(px(theme.scaled_control_height(18.0)))
                 .rounded_full()
                 .flex()
                 .items_center()
@@ -245,6 +246,39 @@ pub(crate) fn song_display_name(song: &lyrics_core::song_queue::SongQueueItem) -
     }
 }
 
+pub(crate) fn active_batch_phase_key(
+    songs: &[lyrics_core::song_queue::SongQueueItem],
+) -> &'static str {
+    if songs
+        .iter()
+        .any(|song| matches!(song.status, SongQueueStatus::Exporting))
+    {
+        "exporting"
+    } else if songs
+        .iter()
+        .any(|song| matches!(song.status, SongQueueStatus::StreamingLyrics))
+    {
+        "streaming-lyrics"
+    } else if songs
+        .iter()
+        .any(|song| matches!(song.status, SongQueueStatus::Thinking))
+    {
+        "thinking"
+    } else if songs
+        .iter()
+        .any(|song| matches!(song.status, SongQueueStatus::WaitingForModel))
+    {
+        "waiting-for-model"
+    } else if songs
+        .iter()
+        .any(|song| matches!(song.status, SongQueueStatus::PreparingAudio))
+    {
+        "preparing-audio"
+    } else {
+        "queued"
+    }
+}
+
 pub(crate) fn queue_status_label(
     app: &LyricsGeneratorApp,
     status: &SongQueueStatus,
@@ -253,6 +287,7 @@ pub(crate) fn queue_status_label(
         SongQueueStatus::Queued => app.text("queued"),
         SongQueueStatus::PreparingAudio => app.text("preparing-audio"),
         SongQueueStatus::WaitingForModel => app.text("waiting-for-model"),
+        SongQueueStatus::Thinking => app.text("thinking"),
         SongQueueStatus::StreamingLyrics => app.text("streaming-lyrics"),
         SongQueueStatus::RefiningLyrics => app.text("refining-lyrics"),
         SongQueueStatus::ReadyForReview => app.text("ready-for-review"),

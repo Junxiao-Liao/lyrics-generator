@@ -9,16 +9,16 @@ use lyrics_core::output_file_naming::{
 };
 use lyrics_core::song_metadata::SongMetadata;
 use lyrics_core::song_queue::{
-    AudioEmbeddingTarget, ExportPreferences, SongQueueItem, SongQueueStatus,
+    AudioEmbeddingTarget, ExportPreferences, SongGenerationHints, SongQueueItem, SongQueueStatus,
 };
 use lyrics_core::synced_lyrics::{
     format_lrc, format_lrc_timestamp, format_plain_text, parse_lrc, SyncedLyricLine, SyncedLyrics,
 };
 use lyrics_runtime::api_keys::{ApiKeySource, ResolvedApiKey};
 use lyrics_runtime::audio_api::{
-    refine_audio_lyrics, transcribe_audio, LyricRefinementRequest, StreamChunkHandler,
+    refine_audio_lyrics, transcribe_audio, LyricRefinementRequest, StreamEvent, StreamEventHandler,
 };
-use lyrics_runtime::batch::BatchRunnerHandle;
+use lyrics_runtime::batch::{BatchEvent, BatchRunnerHandle};
 use lyrics_runtime::model_catalog::discover_audio_models;
 use lyrics_runtime::updater::{
     check_for_updates_with_loopback_urls_for_testing,
@@ -127,8 +127,8 @@ fn openai_chat_audio_sends_real_audio_bytes_and_returns_lrc() {
     profile.base_url = base_url;
     profile.selected_model_id = "audio-chat-test".to_string();
     let key = test_key();
-    let lyrics =
-        transcribe_audio(&profile, Some(&key), &prepared, None, None).expect("chat transcription");
+    let lyrics = transcribe_audio(&profile, Some(&key), &prepared, None, None, None, None)
+        .expect("chat transcription");
     assert_eq!(lyrics.lines.len(), 2);
     assert_eq!(lyrics.lines[0].text, "first line");
     let request = requests.recv().expect("recorded request");
@@ -219,7 +219,7 @@ fn gemini_uses_inline_audio_and_transports_key_in_header() {
     profile.base_url = base_url;
     profile.selected_model_id = "gemini-audio-test".to_string();
     let key = test_key();
-    let lyrics = transcribe_audio(&profile, Some(&key), &prepared, None, None)
+    let lyrics = transcribe_audio(&profile, Some(&key), &prepared, None, None, None, None)
         .expect("Gemini transcription");
     assert_eq!(lyrics.lines[0].text, "gemini lyric");
     let request = requests.recv().expect("recorded request");
@@ -270,7 +270,7 @@ fn transcription_api_sends_multipart_audio_without_forcing_language() {
     profile.base_url = base_url;
     profile.selected_model_id = "whisper-test".to_string();
     let key = test_key();
-    let lyrics = transcribe_audio(&profile, Some(&key), &prepared, None, None)
+    let lyrics = transcribe_audio(&profile, Some(&key), &prepared, None, None, None, None)
         .expect("transcription API result");
     assert_eq!(lyrics.lines.len(), 2);
     assert_eq!(lyrics.detected_language.as_deref(), Some("english"));
@@ -318,7 +318,7 @@ fn transcription_api_falls_back_to_json_when_verbose_format_is_rejected() {
     profile.base_url = base_url;
     profile.selected_model_id = "json-only-transcription-test".to_string();
     let key = test_key();
-    let lyrics = transcribe_audio(&profile, Some(&key), &prepared, None, None)
+    let lyrics = transcribe_audio(&profile, Some(&key), &prepared, None, None, None, None)
         .expect("json fallback result");
     assert_eq!(lyrics.lines[0].text, "fallback lyric");
     assert_eq!(lyrics.lines[0].start_milliseconds, 250);
@@ -358,10 +358,22 @@ fn openai_chat_audio_streams_sse_chunks_with_keepalive_comments() {
     let key = test_key();
     let mut streamed_chunks = Vec::new();
     let lyrics = {
-        let mut chunk_callback = |chunk: &str| streamed_chunks.push(chunk.to_string());
-        let chunk_callback: &mut StreamChunkHandler<'_> = &mut chunk_callback;
-        transcribe_audio(&profile, Some(&key), &prepared, None, Some(chunk_callback))
-            .expect("streaming chat transcription")
+        let mut chunk_callback = |event: StreamEvent<'_>| {
+            if let StreamEvent::Content(chunk) = event {
+                streamed_chunks.push(chunk.to_string());
+            }
+        };
+        let chunk_callback: &mut StreamEventHandler<'_> = &mut chunk_callback;
+        transcribe_audio(
+            &profile,
+            Some(&key),
+            &prepared,
+            None,
+            None,
+            None,
+            Some(chunk_callback),
+        )
+        .expect("streaming chat transcription")
     };
     assert_eq!(lyrics.lines.len(), 2);
     assert_eq!(lyrics.lines[0].text, "first line");
@@ -410,10 +422,22 @@ fn openai_chat_audio_falls_back_when_server_returns_non_streaming_json() {
     let key = test_key();
     let mut streamed_chunks = Vec::new();
     let lyrics = {
-        let mut chunk_callback = |chunk: &str| streamed_chunks.push(chunk.to_string());
-        let chunk_callback: &mut StreamChunkHandler<'_> = &mut chunk_callback;
-        transcribe_audio(&profile, Some(&key), &prepared, None, Some(chunk_callback))
-            .expect("non-streaming JSON fallback")
+        let mut chunk_callback = |event: StreamEvent<'_>| {
+            if let StreamEvent::Content(chunk) = event {
+                streamed_chunks.push(chunk.to_string());
+            }
+        };
+        let chunk_callback: &mut StreamEventHandler<'_> = &mut chunk_callback;
+        transcribe_audio(
+            &profile,
+            Some(&key),
+            &prepared,
+            None,
+            None,
+            None,
+            Some(chunk_callback),
+        )
+        .expect("non-streaming JSON fallback")
     };
     assert_eq!(lyrics.lines[0].text, "json fallback line");
     assert_eq!(streamed_chunks.len(), 1);
@@ -446,8 +470,16 @@ fn openai_chat_audio_surfaces_inline_sse_provider_error() {
     let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
     profile.base_url = base_url;
     profile.selected_model_id = "audio-chat-test".to_string();
-    let error = transcribe_audio(&profile, Some(&test_key()), &prepared, None, None)
-        .expect_err("inline provider error must fail transcription");
+    let error = transcribe_audio(
+        &profile,
+        Some(&test_key()),
+        &prepared,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect_err("inline provider error must fail transcription");
     assert!(format!("{error:#}").contains("upstream audio decode failed"));
     server.join().expect("streaming server");
 }
@@ -475,17 +507,22 @@ fn streaming_transcription_cancels_immediately_on_infinite_loop() {
     let mut chunk_count = 0usize;
     let started = std::time::Instant::now();
     let result = {
-        let mut chunk_callback = |_: &str| {
+        let mut chunk_callback = |event: StreamEvent<'_>| {
+            if !matches!(event, StreamEvent::Content(_)) {
+                return;
+            }
             chunk_count += 1;
             if chunk_count >= 3 {
                 cancellation.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         };
-        let chunk_callback: &mut StreamChunkHandler<'_> = &mut chunk_callback;
+        let chunk_callback: &mut StreamEventHandler<'_> = &mut chunk_callback;
         transcribe_audio(
             &profile,
             Some(&test_key()),
             &prepared,
+            None,
+            None,
             Some(&cancellation),
             Some(chunk_callback),
         )
@@ -521,12 +558,18 @@ fn streaming_transcription_aborts_on_runaway_size_limit() {
     let mut streamed_byte_count = 0usize;
     let started = std::time::Instant::now();
     let result = {
-        let mut chunk_callback = |chunk: &str| streamed_byte_count += chunk.len();
-        let chunk_callback: &mut StreamChunkHandler<'_> = &mut chunk_callback;
+        let mut chunk_callback = |event: StreamEvent<'_>| {
+            if let StreamEvent::Content(chunk) = event {
+                streamed_byte_count += chunk.len();
+            }
+        };
+        let chunk_callback: &mut StreamEventHandler<'_> = &mut chunk_callback;
         transcribe_audio(
             &profile,
             Some(&test_key()),
             &prepared,
+            None,
+            None,
             None,
             Some(chunk_callback),
         )
@@ -591,16 +634,26 @@ fn streaming_idle_timeout_allows_slow_active_stream_and_fails_stalled_stream() {
     let (active_result, stalled_result, retry_result) = std::thread::scope(|scope| {
         let active = scope.spawn(|| {
             let started = std::time::Instant::now();
-            let result = transcribe_audio(&active_profile, Some(key), prepared, None, None);
+            let result =
+                transcribe_audio(&active_profile, Some(key), prepared, None, None, None, None);
             (result, started.elapsed())
         });
         let stalled = scope.spawn(|| {
             let started = std::time::Instant::now();
-            let result = transcribe_audio(&stalled_profile, Some(key), prepared, None, None);
+            let result = transcribe_audio(
+                &stalled_profile,
+                Some(key),
+                prepared,
+                None,
+                None,
+                None,
+                None,
+            );
             (result, started.elapsed())
         });
-        let retry =
-            scope.spawn(|| transcribe_audio(&retry_profile, Some(key), prepared, None, None));
+        let retry = scope.spawn(|| {
+            transcribe_audio(&retry_profile, Some(key), prepared, None, None, None, None)
+        });
         (
             active.join().expect("active stream thread"),
             stalled.join().expect("stalled stream thread"),
@@ -661,10 +714,22 @@ fn gemini_streams_sse_candidates_and_supports_cancellation() {
     let key = test_key();
     let mut streamed_chunks = Vec::new();
     let lyrics = {
-        let mut chunk_callback = |chunk: &str| streamed_chunks.push(chunk.to_string());
-        let chunk_callback: &mut StreamChunkHandler<'_> = &mut chunk_callback;
-        transcribe_audio(&profile, Some(&key), &prepared, None, Some(chunk_callback))
-            .expect("Gemini streaming transcription")
+        let mut chunk_callback = |event: StreamEvent<'_>| {
+            if let StreamEvent::Content(chunk) = event {
+                streamed_chunks.push(chunk.to_string());
+            }
+        };
+        let chunk_callback: &mut StreamEventHandler<'_> = &mut chunk_callback;
+        transcribe_audio(
+            &profile,
+            Some(&key),
+            &prepared,
+            None,
+            None,
+            None,
+            Some(chunk_callback),
+        )
+        .expect("Gemini streaming transcription")
     };
     assert_eq!(lyrics.lines[0].text, "gemini streaming lyric");
     assert_eq!(streamed_chunks.len(), 2);
@@ -678,17 +743,22 @@ fn gemini_streams_sse_candidates_and_supports_cancellation() {
     let cancellation = std::sync::atomic::AtomicBool::new(false);
     let mut chunk_count = 0usize;
     let result = {
-        let mut chunk_callback = |_: &str| {
+        let mut chunk_callback = |event: StreamEvent<'_>| {
+            if !matches!(event, StreamEvent::Content(_)) {
+                return;
+            }
             chunk_count += 1;
             if chunk_count >= 2 {
                 cancellation.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         };
-        let chunk_callback: &mut StreamChunkHandler<'_> = &mut chunk_callback;
+        let chunk_callback: &mut StreamEventHandler<'_> = &mut chunk_callback;
         transcribe_audio(
             &profile,
             Some(&key),
             &prepared,
+            None,
+            None,
             Some(&cancellation),
             Some(chunk_callback),
         )
@@ -1252,8 +1322,12 @@ fn refinement_request_contains_current_lrc_history_and_new_critique() {
     }];
     let mut streamed_chunks = Vec::new();
     let refined = {
-        let mut chunk_callback = |chunk: &str| streamed_chunks.push(chunk.to_string());
-        let chunk_callback: &mut StreamChunkHandler<'_> = &mut chunk_callback;
+        let mut chunk_callback = |event: StreamEvent<'_>| {
+            if let StreamEvent::Content(chunk) = event {
+                streamed_chunks.push(chunk.to_string());
+            }
+        };
+        let chunk_callback: &mut StreamEventHandler<'_> = &mut chunk_callback;
         refine_audio_lyrics(
             &profile,
             Some(&key),
@@ -1262,6 +1336,8 @@ fn refinement_request_contains_current_lrc_history_and_new_critique() {
                 current_lyrics: &current,
                 critique: "move the line slightly earlier",
                 refinement_history: &history,
+                generation_hints: None,
+                metadata: None,
             },
             None,
             Some(chunk_callback),
@@ -1412,7 +1488,7 @@ fn gemini_large_file_upload_is_finalized_used_and_deleted() {
     profile.base_url = base_url;
     profile.selected_model_id = "gemini-audio-test".to_string();
     let key = test_key();
-    let lyrics = transcribe_audio(&profile, Some(&key), &prepared, None, None)
+    let lyrics = transcribe_audio(&profile, Some(&key), &prepared, None, None, None, None)
         .expect("large Gemini transcription");
     assert_eq!(lyrics.lines[0].text, "large file lyric");
 
@@ -2302,7 +2378,8 @@ fn settings_v2_migration_preserves_export_preferences_and_api_key_mode() {
     let loaded = load_settings(&paths);
     assert!(loaded.warning.is_none());
     let settings = loaded.settings;
-    assert_eq!(settings.schema_version, 3);
+    assert_eq!(settings.schema_version, 4);
+    assert_eq!(settings.ui.font_scale_percent, 100);
     let preferences = settings.export_preferences;
     assert!(preferences.embed_into_audio);
     assert_eq!(
@@ -2479,6 +2556,502 @@ fn pcm_wave_bytes(data_size: usize, sample_rate: u32, channels: u16) -> Vec<u8> 
         }
     }
     bytes
+}
+
+#[test]
+fn openai_reasoning_stream_batch_separates_reasoning_and_reports_diagnostics() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let (base_url, requests, server) = start_streaming_mock_server(1, move |_, stream| {
+        write_sse_headers(stream);
+        write_sse_comment(stream, "OPENROUTER PROCESSING");
+        write_sse_payload(
+            stream,
+            &json!({
+                "choices": [{
+                    "delta": { "reasoning": "thinking [00:00.00] decoy " }
+                }]
+            })
+            .to_string(),
+        );
+        write_sse_payload(
+            stream,
+            &json!({
+                "choices": [{
+                    "delta": { "reasoning_content": "more reasoning [00:00.10] decoy\n" }
+                }]
+            })
+            .to_string(),
+        );
+        write_sse_payload(
+            stream,
+            &json!({
+                "choices": [{
+                    "delta": {
+                        "reasoning_details": [
+                            { "type": "reasoning.text", "text": "details [00:00.20] decoy" },
+                            { "type": "reasoning.encrypted", "encrypted": "blob" }
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+        );
+        write_sse_payload(
+            stream,
+            &json!({
+                "choices": [{
+                    "delta": { "content": "[00:01.00]real " }
+                }]
+            })
+            .to_string(),
+        );
+        write_sse_payload(
+            stream,
+            &json!({
+                "choices": [{
+                    "delta": { "content": "lyric\n[00:02.00]second real" },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string(),
+        );
+        write_sse_payload(stream, "[DONE]");
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::OpenRouter);
+    profile.base_url = base_url;
+    profile.selected_model_id = "reasoning-audio-test".to_string();
+    let item = SongQueueItem::new(
+        audio_path,
+        SongMetadata::unknown_for_path(std::path::Path::new("reasoning.wav")),
+    );
+    let runner = BatchRunnerHandle::new();
+    let (sender, receiver) = async_channel::unbounded();
+    assert!(runner.start_generation(
+        vec![item],
+        profile,
+        Some(test_key()),
+        1,
+        temporary.path().join("prepared"),
+        sender,
+    ));
+    let events = collect_batch_events(&receiver);
+    let thinking_position = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                BatchEvent::JobStatus {
+                    status: SongQueueStatus::Thinking,
+                    ..
+                }
+            )
+        })
+        .expect("thinking status event");
+    let streaming_position = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                BatchEvent::JobStatus {
+                    status: SongQueueStatus::StreamingLyrics,
+                    ..
+                }
+            )
+        })
+        .expect("streaming status event");
+    assert!(thinking_position < streaming_position);
+    let reasoning_text = events
+        .iter()
+        .filter_map(|event| match event {
+            BatchEvent::TranscriptionReasoningChunk { chunk, .. } => Some(chunk.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    assert!(reasoning_text.contains("thinking [00:00.00] decoy"));
+    assert!(reasoning_text.contains("more reasoning [00:00.10] decoy"));
+    assert!(reasoning_text.contains("details [00:00.20] decoy"));
+    assert!(!reasoning_text.contains("blob"));
+    let lyrics_text = events
+        .iter()
+        .filter_map(|event| match event {
+            BatchEvent::TranscriptionStreamChunk { chunk, .. } => Some(chunk.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    assert!(lyrics_text.contains("[00:01.00]real lyric"));
+    assert!(!lyrics_text.contains("decoy"));
+    let finished_lyrics = events
+        .iter()
+        .find_map(|event| match event {
+            BatchEvent::TranscriptionFinished { lyrics, .. } => Some(lyrics),
+            _ => None,
+        })
+        .expect("finished lyrics event");
+    assert_eq!(finished_lyrics.lines.len(), 2);
+    assert_eq!(finished_lyrics.lines[0].text, "real lyric");
+    assert_eq!(finished_lyrics.lines[1].text, "second real");
+    let diagnostics = events
+        .iter()
+        .filter_map(|event| match event {
+            BatchEvent::GenerationDiagnosticsUpdated { diagnostics, .. } => Some(diagnostics),
+            _ => None,
+        })
+        .next_back()
+        .expect("generation diagnostics event");
+    assert_eq!(diagnostics.finish_reason.as_deref(), Some("stop"));
+    assert_eq!(diagnostics.prepared_format, "wav");
+    assert!(diagnostics.prepared_size_bytes > 0);
+    assert_eq!(diagnostics.prepared_sample_rate_hz, Some(16_000));
+    assert!(diagnostics.passed_through_original);
+    let request = requests.recv().expect("recorded reasoning request");
+    let body = request_body_json(&request);
+    assert!(body.get("temperature").is_none());
+    server.join().expect("reasoning streaming server");
+}
+
+#[test]
+fn gemini_thought_parts_are_separated_and_default_sampling_is_used() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::GoogleGeminiNative,
+        temporary.path(),
+    )
+    .expect("prepare audio");
+    let (base_url, requests, server) = start_streaming_mock_server(1, move |_, stream| {
+        write_sse_headers(stream);
+        write_sse_payload(
+            stream,
+            &json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [{ "text": "thinking [00:01.00] draft", "thought": true }]
+                    }
+                }]
+            })
+            .to_string(),
+        );
+        write_sse_payload(
+            stream,
+            &json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [{ "text": "[00:05.00]Real lyric" }]
+                    },
+                    "finishReason": "STOP"
+                }]
+            })
+            .to_string(),
+        );
+        write_sse_payload(stream, "[DONE]");
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomGemini);
+    profile.base_url = base_url;
+    profile.selected_model_id = "gemini-thinking-test".to_string();
+    let key = test_key();
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut finish_reasons = Vec::new();
+    let lyrics = {
+        let mut event_callback = |event: StreamEvent<'_>| match event {
+            StreamEvent::Reasoning(chunk) => reasoning.push_str(chunk),
+            StreamEvent::Content(chunk) => content.push_str(chunk),
+            StreamEvent::FinishReason(reason) => finish_reasons.push(reason.to_string()),
+        };
+        let event_callback: &mut StreamEventHandler<'_> = &mut event_callback;
+        transcribe_audio(
+            &profile,
+            Some(&key),
+            &prepared,
+            None,
+            None,
+            None,
+            Some(event_callback),
+        )
+        .expect("Gemini thought-separated transcription")
+    };
+    assert_eq!(lyrics.lines.len(), 1);
+    assert_eq!(lyrics.lines[0].text, "Real lyric");
+    assert_eq!(lyrics.lines[0].start_milliseconds, 5_000);
+    assert!(reasoning.contains("thinking [00:01.00] draft"));
+    assert!(content.contains("[00:05.00]Real lyric"));
+    assert!(!content.contains("draft"));
+    assert_eq!(finish_reasons, vec!["STOP".to_string()]);
+    let request = requests.recv().expect("recorded Gemini request");
+    let body = request_body_json(&request);
+    assert!(body.pointer("/generationConfig/temperature").is_none());
+    server.join().expect("Gemini thought streaming server");
+}
+
+#[test]
+fn reasoning_only_length_finish_returns_actionable_diagnostic_error() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::OpenAiCompatibleChatAudio,
+        temporary.path(),
+    )
+    .expect("prepare audio");
+    let (base_url, _requests, server) = start_streaming_mock_server(1, move |_, stream| {
+        write_sse_headers(stream);
+        write_sse_payload(
+            stream,
+            &json!({
+                "choices": [{
+                    "delta": { "reasoning": "analysis only [00:00.00] decoy" },
+                    "finish_reason": "length"
+                }]
+            })
+            .to_string(),
+        );
+        write_sse_payload(stream, "[DONE]");
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = base_url;
+    profile.selected_model_id = "reasoning-only-test".to_string();
+    let error = transcribe_audio(
+        &profile,
+        Some(&test_key()),
+        &prepared,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect_err("reasoning-only response must fail");
+    let message = format!("{error:#}");
+    assert!(message.contains("model finished reasoning without emitting lyrics"));
+    assert!(message.contains("length"));
+    server.join().expect("reasoning-only streaming server");
+}
+
+#[test]
+fn openai_generation_hints_are_transmitted_and_empty_hints_stay_clean() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::OpenAiCompatibleChatAudio,
+        temporary.path(),
+    )
+    .expect("prepare audio");
+    let (base_url, requests, server) = start_mock_server(2, move |_| {
+        json_response(json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "[00:01.00]hinted lyric"
+                }
+            }]
+        }))
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = base_url;
+    profile.selected_model_id = "hinted-audio-test".to_string();
+    let mut metadata = SongMetadata::unknown_for_path(&audio_path);
+    metadata.title = Some("星海合唱".to_string());
+    metadata.artist = Some("Example Artist".to_string());
+    let hints = SongGenerationHints {
+        language_hint: "Cantonese (Traditional Chinese)".to_string(),
+        include_track_metadata: true,
+        reference_lyrics: Some("第一句參考歌詞\n第二句參考歌詞".to_string()),
+    };
+    let key = test_key();
+    transcribe_audio(
+        &profile,
+        Some(&key),
+        &prepared,
+        Some(&hints),
+        Some(&metadata),
+        None,
+        None,
+    )
+    .expect("hinted chat transcription");
+    transcribe_audio(
+        &profile,
+        Some(&key),
+        &prepared,
+        Some(&SongGenerationHints::default()),
+        Some(&metadata),
+        None,
+        None,
+    )
+    .expect("unhinted chat transcription");
+    let hinted_request = requests.recv().expect("hinted request");
+    let hinted_body = request_body_json(&hinted_request);
+    let hinted_prompt = hinted_body
+        .pointer("/messages/1/content/0/text")
+        .and_then(|value| value.as_str())
+        .expect("OpenAI user prompt");
+    assert!(hinted_prompt
+        .contains("Language and script guidance: prioritize Cantonese (Traditional Chinese)"));
+    assert!(hinted_prompt.contains("Track metadata context"));
+    assert!(hinted_prompt.contains("title=星海合唱"));
+    assert!(hinted_prompt.contains("artist=Example Artist"));
+    assert!(hinted_prompt.contains("Reference lyrics alignment guidance"));
+    assert!(hinted_prompt.contains("第一句參考歌詞"));
+    assert!(hinted_prompt.contains("第二句參考歌詞"));
+    let unhinted_request = requests.recv().expect("unhinted request");
+    let unhinted_body = request_body_json(&unhinted_request);
+    let unhinted_prompt = unhinted_body
+        .pointer("/messages/1/content/0/text")
+        .and_then(|value| value.as_str())
+        .expect("clean OpenAI user prompt");
+    assert!(!unhinted_prompt.contains("Track metadata context"));
+    assert!(!unhinted_prompt.contains("Reference lyrics alignment guidance"));
+    assert!(!unhinted_prompt.contains("Language and script guidance"));
+    assert!(!unhinted_prompt.contains("星海合唱"));
+    server.join().expect("OpenAI hints server");
+}
+
+#[test]
+fn gemini_generation_hints_are_transmitted_and_empty_hints_stay_clean() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::GoogleGeminiNative,
+        temporary.path(),
+    )
+    .expect("prepare audio");
+    let (base_url, requests, server) = start_mock_server(2, move |_| {
+        json_response(json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{ "text": "[00:01.00]hinted lyric" }]
+                }
+            }]
+        }))
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomGemini);
+    profile.base_url = base_url;
+    profile.selected_model_id = "gemini-hinted-test".to_string();
+    let mut metadata = SongMetadata::unknown_for_path(&audio_path);
+    metadata.title = Some("星海合唱".to_string());
+    metadata.artist = Some("Example Artist".to_string());
+    let hints = SongGenerationHints {
+        language_hint: "Cantonese (Traditional Chinese)".to_string(),
+        include_track_metadata: true,
+        reference_lyrics: Some("第一句參考歌詞\n第二句參考歌詞".to_string()),
+    };
+    let key = test_key();
+    transcribe_audio(
+        &profile,
+        Some(&key),
+        &prepared,
+        Some(&hints),
+        Some(&metadata),
+        None,
+        None,
+    )
+    .expect("hinted Gemini transcription");
+    transcribe_audio(
+        &profile,
+        Some(&key),
+        &prepared,
+        Some(&SongGenerationHints::default()),
+        Some(&metadata),
+        None,
+        None,
+    )
+    .expect("unhinted Gemini transcription");
+    let hinted_request = requests.recv().expect("hinted Gemini request");
+    let hinted_body = request_body_json(&hinted_request);
+    let hinted_prompt = hinted_body
+        .pointer("/contents/0/parts/0/text")
+        .and_then(|value| value.as_str())
+        .expect("Gemini prompt");
+    assert!(hinted_prompt
+        .contains("Language and script guidance: prioritize Cantonese (Traditional Chinese)"));
+    assert!(hinted_prompt.contains("title=星海合唱"));
+    assert!(hinted_prompt.contains("artist=Example Artist"));
+    assert!(hinted_prompt.contains("Reference lyrics alignment guidance"));
+    assert!(hinted_prompt.contains("第一句參考歌詞"));
+    let unhinted_request = requests.recv().expect("unhinted Gemini request");
+    let unhinted_body = request_body_json(&unhinted_request);
+    let unhinted_prompt = unhinted_body
+        .pointer("/contents/0/parts/0/text")
+        .and_then(|value| value.as_str())
+        .expect("clean Gemini prompt");
+    assert!(!unhinted_prompt.contains("Track metadata context"));
+    assert!(!unhinted_prompt.contains("Reference lyrics alignment guidance"));
+    assert!(!unhinted_prompt.contains("Language and script guidance"));
+    assert!(!unhinted_prompt.contains("星海合唱"));
+    server.join().expect("Gemini hints server");
+}
+
+#[test]
+fn settings_font_scale_migrates_and_normalizes_schema_v4() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let root = temporary.path().join("storage");
+    let paths = AppPaths {
+        storage_mode: StorageMode::Portable,
+        config_dir: root.clone(),
+        state_dir: root.clone(),
+        data_dir: root.clone(),
+        cache_dir: root.join("cache"),
+        logs_dir: root.join("logs"),
+        temp_audio_dir: root.join("cache").join("prepared-audio"),
+        updates_dir: root.join("cache").join("updates"),
+    };
+    paths
+        .ensure_directories()
+        .expect("create settings directories");
+    for (legacy_scale, expected_percent) in [("Compact", 90), ("Default", 100), ("Large", 115)] {
+        let legacy = json!({
+            "schema_version": 3,
+            "ui": {
+                "font_scale": legacy_scale
+            }
+        });
+        std::fs::write(
+            paths.settings_file(),
+            serde_json::to_vec_pretty(&legacy).expect("serialize schema v3 settings"),
+        )
+        .expect("write schema v3 settings");
+        let loaded = load_settings(&paths);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.schema_version, 4);
+        assert_eq!(loaded.settings.ui.font_scale_percent, expected_percent);
+    }
+    for (stored_percent, expected_percent) in [(42, 75), (113, 115), (260, 200)] {
+        let current = json!({
+            "schema_version": 4,
+            "ui": {
+                "font_scale_percent": stored_percent
+            }
+        });
+        std::fs::write(
+            paths.settings_file(),
+            serde_json::to_vec_pretty(&current).expect("serialize schema v4 settings"),
+        )
+        .expect("write schema v4 settings");
+        let loaded = load_settings(&paths);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.settings.schema_version, 4);
+        assert_eq!(loaded.settings.ui.font_scale_percent, expected_percent);
+    }
+}
+
+fn collect_batch_events(receiver: &async_channel::Receiver<BatchEvent>) -> Vec<BatchEvent> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut events = Vec::new();
+    while std::time::Instant::now() < deadline {
+        match receiver.try_recv() {
+            Ok(event) => {
+                let finished = matches!(event, BatchEvent::BatchFinished { .. });
+                events.push(event);
+                if finished {
+                    break;
+                }
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+    events
 }
 
 fn wav_sample_rate(bytes: &[u8]) -> u32 {

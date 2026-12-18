@@ -23,7 +23,7 @@ pub fn test_audio_model_connection(
 ) -> Result<ConnectionTestResult> {
     let prepared_audio = prepared_test_tone();
     let started = Instant::now();
-    match transcribe_audio(profile, api_key, &prepared_audio, None, None) {
+    match transcribe_audio(profile, api_key, &prepared_audio, None, None, None, None) {
         Ok(_) => Ok(ConnectionTestResult {
             latency: started.elapsed(),
             detail: ConnectionTestDetail::ReturnedTimestampedLyrics,

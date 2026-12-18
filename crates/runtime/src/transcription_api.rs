@@ -1,5 +1,5 @@
 use crate::api_keys::ResolvedApiKey;
-use crate::audio_api::StreamChunkHandler;
+use crate::audio_api::{StreamEvent, StreamEventHandler};
 use crate::http::{
     endpoint_url, ensure_operation_not_cancelled, execute_async_with_retries, run_streaming_future,
     streaming_client,
@@ -8,6 +8,7 @@ use crate::sse_stream::read_response_body_cancellable;
 use anyhow::{bail, Context, Result};
 use lyrics_audio::audio_preparation::PreparedAudio;
 use lyrics_core::api_provider::ApiProviderProfile;
+use lyrics_core::song_queue::SongGenerationHints;
 use lyrics_core::synced_lyrics::{
     extract_lrc_payload, format_lrc, parse_lrc, SyncedLyricLine, SyncedLyrics,
 };
@@ -18,8 +19,9 @@ pub fn transcribe_with_transcription_api<'stream>(
     profile: &ApiProviderProfile,
     api_key: Option<&ResolvedApiKey>,
     prepared_audio: &PreparedAudio,
+    generation_hints: Option<&SongGenerationHints>,
     cancellation: Option<&AtomicBool>,
-    on_chunk: Option<&'stream mut StreamChunkHandler<'stream>>,
+    on_event: Option<&'stream mut StreamEventHandler<'stream>>,
 ) -> Result<SyncedLyrics> {
     ensure_operation_not_cancelled(cancellation)?;
     let client = streaming_client(profile.request_timeout_seconds)?;
@@ -32,9 +34,12 @@ pub fn transcribe_with_transcription_api<'stream>(
                 endpoint.clone(),
                 profile,
                 prepared_audio,
-                api_key_value.as_deref(),
-                "verbose_json",
-                true,
+                TranscriptionRequestOptions {
+                    api_key: api_key_value.as_deref(),
+                    generation_hints,
+                    response_format: "verbose_json",
+                    include_timestamp_granularities: true,
+                },
             )
         })
         .await?;
@@ -53,9 +58,12 @@ pub fn transcribe_with_transcription_api<'stream>(
                         endpoint.clone(),
                         profile,
                         prepared_audio,
-                        api_key_value.as_deref(),
-                        "json",
-                        false,
+                        TranscriptionRequestOptions {
+                            api_key: api_key_value.as_deref(),
+                            generation_hints,
+                            response_format: "json",
+                            include_timestamp_granularities: false,
+                        },
                     )
                 })
                 .await?;
@@ -84,10 +92,18 @@ pub fn transcribe_with_transcription_api<'stream>(
         );
     })??;
     let lyrics = parse_transcription_response(&response_body)?;
-    if let Some(callback) = on_chunk {
-        callback(&format_lrc(&lyrics, None));
+    if let Some(callback) = on_event {
+        let formatted = format_lrc(&lyrics, None);
+        callback(StreamEvent::Content(&formatted));
     }
     Ok(lyrics)
+}
+
+struct TranscriptionRequestOptions<'a> {
+    api_key: Option<&'a str>,
+    generation_hints: Option<&'a SongGenerationHints>,
+    response_format: &'static str,
+    include_timestamp_granularities: bool,
 }
 
 fn build_transcription_request(
@@ -95,9 +111,7 @@ fn build_transcription_request(
     endpoint: reqwest::Url,
     profile: &ApiProviderProfile,
     prepared_audio: &PreparedAudio,
-    api_key: Option<&str>,
-    response_format: &'static str,
-    include_timestamp_granularities: bool,
+    options: TranscriptionRequestOptions<'_>,
 ) -> reqwest::RequestBuilder {
     let file_part = reqwest::multipart::Part::bytes(prepared_audio.bytes.clone())
         .file_name(prepared_audio.file_name.clone())
@@ -106,15 +120,46 @@ fn build_transcription_request(
     let mut form = reqwest::multipart::Form::new()
         .part("file", file_part)
         .text("model", profile.selected_model_id.clone())
-        .text("response_format", response_format);
-    if include_timestamp_granularities {
+        .text("response_format", options.response_format);
+    if options.include_timestamp_granularities {
         form = form.text("timestamp_granularities[]", "segment");
     }
+    if let Some(hints) = options.generation_hints {
+        if let Some(language) = iso_639_1_language_hint(&hints.language_hint) {
+            form = form.text("language", language);
+        }
+        if let Some(prompt) = transcription_prompt_hint(hints) {
+            form = form.text("prompt", prompt);
+        }
+    }
     let mut request = client.post(endpoint).multipart(form);
-    if let Some(api_key) = api_key {
+    if let Some(api_key) = options.api_key {
         request = request.bearer_auth(api_key);
     }
     request
+}
+
+fn iso_639_1_language_hint(language_hint: &str) -> Option<String> {
+    let hint = language_hint.trim();
+    (hint.len() == 2 && hint.bytes().all(|byte| byte.is_ascii_alphabetic()))
+        .then(|| hint.to_ascii_lowercase())
+}
+
+fn transcription_prompt_hint(hints: &SongGenerationHints) -> Option<String> {
+    let language_hint = hints.language_hint.trim();
+    let reference_lyrics = hints
+        .reference_lyrics
+        .as_deref()
+        .map(str::trim)
+        .filter(|lyrics| !lyrics.is_empty())
+        .unwrap_or_default();
+    let prompt = match (language_hint.is_empty(), reference_lyrics.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("Language guidance: {language_hint}"),
+        (true, false) => reference_lyrics.to_string(),
+        (false, false) => format!("Language guidance: {language_hint}\n{reference_lyrics}"),
+    };
+    (!prompt.is_empty()).then(|| prompt.chars().take(1_000).collect())
 }
 
 fn verbose_json_rejection(error_body: &str) -> bool {

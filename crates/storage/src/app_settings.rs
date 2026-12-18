@@ -9,7 +9,23 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-pub const SETTINGS_SCHEMA_VERSION: u32 = 3;
+pub const SETTINGS_SCHEMA_VERSION: u32 = 4;
+pub const MIN_FONT_SCALE_PERCENT: u16 = 75;
+pub const MAX_FONT_SCALE_PERCENT: u16 = 200;
+pub const FONT_SCALE_STEP_PERCENT: u16 = 5;
+pub const DEFAULT_FONT_SCALE_PERCENT: u16 = 100;
+
+pub fn normalize_font_scale_percent(percent: u16) -> u16 {
+    let clamped = percent.clamp(MIN_FONT_SCALE_PERCENT, MAX_FONT_SCALE_PERCENT);
+    let offset = clamped - MIN_FONT_SCALE_PERCENT;
+    let snapped_offset = ((offset + FONT_SCALE_STEP_PERCENT / 2) / FONT_SCALE_STEP_PERCENT)
+        * FONT_SCALE_STEP_PERCENT;
+    (MIN_FONT_SCALE_PERCENT + snapped_offset).min(MAX_FONT_SCALE_PERCENT)
+}
+
+pub fn font_scale_multiplier(percent: u16) -> f32 {
+    normalize_font_scale_percent(percent) as f32 / 100.0
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ThemePreference {
@@ -18,29 +34,12 @@ pub enum ThemePreference {
     System,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum FontScalePreference {
-    Compact,
-    Default,
-    Large,
-}
-
-impl FontScalePreference {
-    pub fn multiplier(self) -> f32 {
-        match self {
-            Self::Compact => 0.92,
-            Self::Default => 1.0,
-            Self::Large => 1.12,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
     pub language: UiLanguage,
     pub theme: ThemePreference,
-    pub font_scale: FontScalePreference,
+    pub font_scale_percent: u16,
 }
 
 impl Default for UiSettings {
@@ -48,7 +47,7 @@ impl Default for UiSettings {
         Self {
             language: UiLanguage::English,
             theme: ThemePreference::System,
-            font_scale: FontScalePreference::Default,
+            font_scale_percent: DEFAULT_FONT_SCALE_PERCENT,
         }
     }
 }
@@ -164,21 +163,23 @@ fn migrate_settings_value(mut value: serde_json::Value) -> Result<AppSettings, S
         .unwrap_or_default() as u32;
     if version == 2 {
         migrate_v2_settings_value(&mut value)?;
+        migrate_v3_settings_value(&mut value)?;
+    } else if version == 3 {
+        migrate_v3_settings_value(&mut value)?;
     } else if version != SETTINGS_SCHEMA_VERSION {
         return Err("incompatible settings schema version".to_string());
     }
-    serde_json::from_value::<AppSettings>(value)
-        .map_err(|error| format!("settings JSON could not be parsed: {error}"))
+    let mut settings = serde_json::from_value::<AppSettings>(value)
+        .map_err(|error| format!("settings JSON could not be parsed: {error}"))?;
+    settings.ui.font_scale_percent = normalize_font_scale_percent(settings.ui.font_scale_percent);
+    Ok(settings)
 }
 
 fn migrate_v2_settings_value(value: &mut serde_json::Value) -> Result<(), String> {
     let object = value
         .as_object_mut()
         .ok_or_else(|| "settings JSON root must be an object".to_string())?;
-    object.insert(
-        "schema_version".to_string(),
-        serde_json::Value::from(SETTINGS_SCHEMA_VERSION),
-    );
+    object.insert("schema_version".to_string(), serde_json::Value::from(3));
     let embedding = object
         .remove("embedding")
         .unwrap_or_else(|| serde_json::json!({}));
@@ -235,6 +236,32 @@ fn migrate_v2_settings_value(value: &mut serde_json::Value) -> Result<(), String
             );
         }
     }
+    Ok(())
+}
+
+fn migrate_v3_settings_value(value: &mut serde_json::Value) -> Result<(), String> {
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| "settings JSON root must be an object".to_string())?;
+    if let Some(ui) = object
+        .get_mut("ui")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let legacy_scale = ui.remove("font_scale");
+        let percent = match legacy_scale.as_ref().and_then(serde_json::Value::as_str) {
+            Some("Compact") => 90,
+            Some("Large") => 115,
+            _ => DEFAULT_FONT_SCALE_PERCENT,
+        };
+        ui.insert(
+            "font_scale_percent".to_string(),
+            serde_json::Value::from(percent),
+        );
+    }
+    object.insert(
+        "schema_version".to_string(),
+        serde_json::Value::from(SETTINGS_SCHEMA_VERSION),
+    );
     Ok(())
 }
 

@@ -11,6 +11,7 @@ use std::path::Path;
 #[derive(Clone, Debug)]
 pub struct AudioInspection {
     pub metadata: SongMetadata,
+    pub sample_rate_hz: Option<u32>,
     pub existing_embedded_lyrics: Option<String>,
 }
 
@@ -21,6 +22,7 @@ pub fn inspect_audio(path: &Path) -> Result<AudioInspection> {
         .context("failed to detect audio file type")?
         .read()
         .with_context(|| format!("failed to inspect audio metadata in {}", path.display()))?;
+    let sample_rate_hz = tagged_file.properties().sample_rate();
     let metadata = SongMetadata {
         format: map_file_type(tagged_file.file_type()),
         duration_milliseconds: Some(tagged_file.properties().duration().as_millis() as u64),
@@ -41,6 +43,7 @@ pub fn inspect_audio(path: &Path) -> Result<AudioInspection> {
         });
     Ok(AudioInspection {
         metadata,
+        sample_rate_hz,
         existing_embedded_lyrics,
     })
 }

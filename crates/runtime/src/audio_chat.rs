@@ -1,5 +1,5 @@
 use crate::api_keys::ResolvedApiKey;
-use crate::audio_api::{LyricRefinementRequest, StreamChunkHandler};
+use crate::audio_api::{LyricRefinementRequest, StreamEventHandler};
 use crate::http::{
     endpoint_url, ensure_operation_not_cancelled, execute_async_with_retries, expect_async_success,
     run_streaming_future, streaming_client,
@@ -7,11 +7,13 @@ use crate::http::{
 use crate::prompts::{
     refinement_user_prompt, transcription_system_prompt, transcription_user_prompt,
 };
-use crate::sse_stream::consume_streaming_json_response;
+use crate::sse_stream::{consume_streaming_json_response, StreamCompletion, StreamDelta};
 use anyhow::{Context, Result};
 use base64::Engine;
 use lyrics_audio::audio_preparation::PreparedAudio;
 use lyrics_core::api_provider::{ApiProviderPreset, ApiProviderProfile};
+use lyrics_core::song_metadata::SongMetadata;
+use lyrics_core::song_queue::SongGenerationHints;
 use lyrics_core::synced_lyrics::{extract_lrc_payload, parse_lrc, SyncedLyrics};
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
@@ -20,19 +22,25 @@ pub fn transcribe_with_audio_chat<'stream>(
     profile: &ApiProviderProfile,
     api_key: Option<&ResolvedApiKey>,
     prepared_audio: &PreparedAudio,
+    generation_hints: Option<&SongGenerationHints>,
+    metadata: Option<&SongMetadata>,
     cancellation: Option<&AtomicBool>,
-    on_chunk: Option<&'stream mut StreamChunkHandler<'stream>>,
+    on_event: Option<&'stream mut StreamEventHandler<'stream>>,
 ) -> Result<SyncedLyrics> {
-    let response_text = send_audio_chat_request(
+    let completion = send_audio_chat_request(
         profile,
         api_key,
         prepared_audio,
         &transcription_system_prompt(),
-        &transcription_user_prompt(prepared_audio.duration_milliseconds),
+        &transcription_user_prompt(
+            prepared_audio.duration_milliseconds,
+            generation_hints,
+            metadata,
+        ),
         cancellation,
-        on_chunk,
+        on_event,
     )?;
-    parse_lrc_response(&response_text)
+    parse_lrc_response(&completion.content)
 }
 
 pub fn refine_with_audio_chat<'stream>(
@@ -40,24 +48,26 @@ pub fn refine_with_audio_chat<'stream>(
     api_key: Option<&ResolvedApiKey>,
     request: LyricRefinementRequest<'_>,
     cancellation: Option<&AtomicBool>,
-    on_chunk: Option<&'stream mut StreamChunkHandler<'stream>>,
+    on_event: Option<&'stream mut StreamEventHandler<'stream>>,
 ) -> Result<SyncedLyrics> {
     let user_prompt = refinement_user_prompt(
         request.current_lyrics,
         request.critique,
         request.refinement_history,
         request.prepared_audio.duration_milliseconds,
+        request.generation_hints,
+        request.metadata,
     );
-    let response_text = send_audio_chat_request(
+    let completion = send_audio_chat_request(
         profile,
         api_key,
         request.prepared_audio,
         &transcription_system_prompt(),
         &user_prompt,
         cancellation,
-        on_chunk,
+        on_event,
     )?;
-    parse_lrc_response(&response_text)
+    parse_lrc_response(&completion.content)
 }
 
 fn send_audio_chat_request<'stream>(
@@ -67,8 +77,8 @@ fn send_audio_chat_request<'stream>(
     system_prompt: &str,
     user_prompt: &str,
     cancellation: Option<&AtomicBool>,
-    on_chunk: Option<&'stream mut StreamChunkHandler<'stream>>,
-) -> Result<String> {
+    on_event: Option<&'stream mut StreamEventHandler<'stream>>,
+) -> Result<StreamCompletion> {
     ensure_operation_not_cancelled(cancellation)?;
     let format = prepared_audio
         .openai_input_audio_format
@@ -98,7 +108,6 @@ fn send_audio_chat_request<'stream>(
                 ]
             }
         ],
-        "temperature": 0.1,
         "stream": true
     });
     let preset = profile.preset;
@@ -132,43 +141,105 @@ fn send_audio_chat_request<'stream>(
             response,
             cancellation,
             extract_openai_stream_delta,
-            extract_openai_message_text,
-            on_chunk,
+            extract_openai_complete_message,
+            on_event,
         )
         .await
     })?
 }
 
-fn extract_openai_stream_delta(response: &Value) -> Result<Option<String>> {
+fn extract_openai_stream_delta(response: &Value) -> Result<StreamDelta> {
     let Some(choice) = response
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|choices| choices.first())
     else {
-        return Ok(None);
+        return Ok(StreamDelta::default());
     };
-    let delta_text = choice
-        .get("delta")
+    let delta = choice.get("delta");
+    let message = choice.get("message");
+    let content = delta
         .and_then(|delta| delta.get("content"))
-        .and_then(extract_content_text);
-    let message_text = choice
-        .get("message")
-        .and_then(|message| message.get("content"))
-        .and_then(extract_content_text);
-    Ok(delta_text.or(message_text))
+        .and_then(extract_content_text)
+        .or_else(|| {
+            message
+                .and_then(|message| message.get("content"))
+                .and_then(extract_content_text)
+        });
+    let reasoning = delta
+        .and_then(extract_reasoning_text)
+        .or_else(|| message.and_then(extract_reasoning_text));
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(ToOwned::to_owned);
+    Ok(StreamDelta {
+        reasoning,
+        content,
+        finish_reason,
+    })
 }
 
-fn extract_openai_message_text(response: &Value) -> Result<String> {
-    let content = response
+fn extract_openai_complete_message(response: &Value) -> Result<StreamCompletion> {
+    let choice = response
         .get("choices")
         .and_then(Value::as_array)
         .and_then(|choices| choices.first())
-        .and_then(|choice| choice.get("message"))
-        .and_then(|message| message.get("content"))
+        .context("audio chat response did not contain a choice")?;
+    let message = choice
+        .get("message")
         .context("audio chat response did not contain a message")?;
-    extract_content_text(content)
-        .filter(|text| !text.trim().is_empty())
-        .context("audio chat response message had an unsupported content shape")
+    let content = message
+        .get("content")
+        .and_then(extract_content_text)
+        .unwrap_or_default();
+    let reasoning = extract_reasoning_text(message).unwrap_or_default();
+    if content.trim().is_empty() && reasoning.trim().is_empty() {
+        return Err(anyhow::anyhow!(
+            "audio chat response message had an unsupported content shape"
+        ));
+    }
+    Ok(StreamCompletion {
+        reasoning,
+        content,
+        finish_reason: choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(ToOwned::to_owned),
+    })
+}
+
+fn extract_reasoning_text(container: &Value) -> Option<String> {
+    for key in ["reasoning", "reasoning_content"] {
+        if let Some(text) = container
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            return Some(text.to_string());
+        }
+    }
+    let details = container.get("reasoning_details")?.as_array()?;
+    let text = details
+        .iter()
+        .filter_map(|detail| {
+            let detail_type = detail.get("type").and_then(Value::as_str);
+            match detail_type {
+                Some("reasoning.text") => detail.get("text").and_then(Value::as_str),
+                Some("reasoning.summary") => detail.get("summary").and_then(Value::as_str),
+                Some(_) => None,
+                None => detail
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| detail.get("summary").and_then(Value::as_str)),
+            }
+        })
+        .collect::<String>();
+    (!text.is_empty()).then_some(text)
 }
 
 fn extract_content_text(content: &Value) -> Option<String> {

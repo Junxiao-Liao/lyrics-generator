@@ -1,51 +1,70 @@
+use crate::audio_api::{StreamEvent, StreamEventHandler};
 use crate::http::ensure_operation_not_cancelled;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-pub const MAX_STREAMED_RESPONSE_BYTES: usize = 512 * 1024;
+pub const MAX_STREAMED_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_STREAM_LINE_BYTES: usize = 128 * 1024;
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamDelta {
+    pub reasoning: Option<String>,
+    pub content: Option<String>,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamCompletion {
+    pub reasoning: String,
+    pub content: String,
+    pub finish_reason: Option<String>,
+}
 
 pub async fn consume_streaming_json_response<'callback>(
     response: reqwest::Response,
     cancellation: Option<&AtomicBool>,
-    mut extract_delta: impl FnMut(&Value) -> Result<Option<String>>,
-    mut extract_complete_text: impl FnMut(&Value) -> Result<String>,
-    mut on_chunk: Option<&'callback mut (dyn FnMut(&str) + Send + 'callback)>,
-) -> Result<String> {
+    mut extract_delta: impl FnMut(&Value) -> Result<StreamDelta>,
+    mut extract_complete: impl FnMut(&Value) -> Result<StreamCompletion>,
+    mut on_event: Option<&'callback mut StreamEventHandler<'callback>>,
+) -> Result<StreamCompletion> {
     ensure_operation_not_cancelled(cancellation)?;
     let event_stream = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .map(|value| value.to_ascii_lowercase().starts_with("text/event-stream"))
+        .map(|value| {
+            value
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("text/event-stream")
+        })
         .unwrap_or(false);
     if event_stream {
-        read_event_stream(response, cancellation, &mut extract_delta, &mut on_chunk).await
+        read_event_stream(response, cancellation, &mut extract_delta, &mut on_event).await
     } else {
         let body = read_response_body_cancellable(response, cancellation).await?;
         let value: Value =
             serde_json::from_slice(&body).context("failed to parse JSON response body")?;
         reject_streaming_payload_error(&value)?;
-        let text = extract_complete_text(&value)?;
-        if !text.is_empty() {
-            emit_chunk(&mut on_chunk, &text);
-        }
-        Ok(text)
+        let completion = extract_complete(&value)?;
+        emit_completion_events(&completion, &mut on_event);
+        validate_stream_completion(&completion, "model response")?;
+        Ok(completion)
     }
 }
 
 async fn read_event_stream<'callback>(
     response: reqwest::Response,
     cancellation: Option<&AtomicBool>,
-    extract_delta: &mut impl FnMut(&Value) -> Result<Option<String>>,
-    on_chunk: &mut Option<&'callback mut (dyn FnMut(&str) + Send + 'callback)>,
-) -> Result<String> {
+    extract_delta: &mut impl FnMut(&Value) -> Result<StreamDelta>,
+    on_event: &mut Option<&'callback mut StreamEventHandler<'callback>>,
+) -> Result<StreamCompletion> {
     let mut response = response;
     let mut parser = SseEventParser::default();
-    let mut accumulated = String::new();
+    let mut completion = StreamCompletion::default();
     let mut pending_bytes = Vec::new();
     let mut done = false;
     let mut eof = false;
@@ -68,7 +87,7 @@ async fn read_event_stream<'callback>(
                     break;
                 }
                 SseEvent::Payload(payload) => {
-                    append_stream_payload(&payload, &mut accumulated, extract_delta, on_chunk)?
+                    append_stream_payload(&payload, &mut completion, extract_delta, on_event)?
                 }
             }
         }
@@ -82,15 +101,43 @@ async fn read_event_stream<'callback>(
         }
         if let Some(payload) = parser.finish() {
             if payload.trim() != "[DONE]" {
-                append_stream_payload(&payload, &mut accumulated, extract_delta, on_chunk)?;
+                append_stream_payload(&payload, &mut completion, extract_delta, on_event)?;
             }
         }
     }
     ensure_operation_not_cancelled(cancellation)?;
-    if accumulated.trim().is_empty() {
-        bail!("streaming response finished without model text");
+    validate_stream_completion(&completion, "streaming response")?;
+    Ok(completion)
+}
+
+fn validate_stream_completion(completion: &StreamCompletion, response_kind: &str) -> Result<()> {
+    if !completion.content.trim().is_empty() {
+        return Ok(());
     }
-    Ok(accumulated)
+    if !completion.reasoning.trim().is_empty() {
+        let finish_reason = completion
+            .finish_reason
+            .as_deref()
+            .map(|reason| format!(" (finish reason: {reason})"))
+            .unwrap_or_default();
+        bail!("model finished reasoning without emitting lyrics{finish_reason}");
+    }
+    bail!("{response_kind} finished without model text");
+}
+
+fn emit_completion_events<'callback>(
+    completion: &StreamCompletion,
+    on_event: &mut Option<&'callback mut StreamEventHandler<'callback>>,
+) {
+    if !completion.reasoning.is_empty() {
+        emit_event(on_event, StreamEvent::Reasoning(&completion.reasoning));
+    }
+    if !completion.content.is_empty() {
+        emit_event(on_event, StreamEvent::Content(&completion.content));
+    }
+    if let Some(finish_reason) = completion.finish_reason.as_deref() {
+        emit_event(on_event, StreamEvent::FinishReason(finish_reason));
+    }
 }
 
 pub async fn read_response_body_cancellable(
@@ -132,32 +179,62 @@ async fn read_chunk_cancellable(
 
 fn append_stream_payload<'callback>(
     payload: &str,
-    accumulated: &mut String,
-    extract_delta: &mut impl FnMut(&Value) -> Result<Option<String>>,
-    on_chunk: &mut Option<&'callback mut (dyn FnMut(&str) + Send + 'callback)>,
+    completion: &mut StreamCompletion,
+    extract_delta: &mut impl FnMut(&Value) -> Result<StreamDelta>,
+    on_event: &mut Option<&'callback mut StreamEventHandler<'callback>>,
 ) -> Result<()> {
     let value: Value =
         serde_json::from_str(payload).context("streaming response event was not valid JSON")?;
     reject_streaming_payload_error(&value)?;
-    if let Some(delta) = extract_delta(&value)? {
-        if delta.is_empty() {
-            return Ok(());
-        }
-        if accumulated.len().saturating_add(delta.len()) > MAX_STREAMED_RESPONSE_BYTES {
-            bail!("model output exceeded safety limit; possible repetition loop");
-        }
-        accumulated.push_str(&delta);
-        emit_chunk(on_chunk, &delta);
+    let delta = extract_delta(&value)?;
+    let added_bytes = delta
+        .reasoning
+        .as_deref()
+        .map(str::len)
+        .unwrap_or_default()
+        .saturating_add(delta.content.as_deref().map(str::len).unwrap_or_default());
+    if completion
+        .reasoning
+        .len()
+        .saturating_add(completion.content.len())
+        .saturating_add(added_bytes)
+        > MAX_STREAMED_RESPONSE_BYTES
+    {
+        bail!("model output exceeded safety limit; possible repetition loop");
+    }
+    if let Some(reasoning) = delta
+        .reasoning
+        .as_deref()
+        .filter(|reasoning| !reasoning.is_empty())
+    {
+        completion.reasoning.push_str(reasoning);
+        emit_event(on_event, StreamEvent::Reasoning(reasoning));
+    }
+    if let Some(content) = delta
+        .content
+        .as_deref()
+        .filter(|content| !content.is_empty())
+    {
+        completion.content.push_str(content);
+        emit_event(on_event, StreamEvent::Content(content));
+    }
+    if let Some(finish_reason) = delta
+        .finish_reason
+        .as_deref()
+        .filter(|finish_reason| !finish_reason.trim().is_empty())
+    {
+        completion.finish_reason = Some(finish_reason.to_string());
+        emit_event(on_event, StreamEvent::FinishReason(finish_reason));
     }
     Ok(())
 }
 
-fn emit_chunk<'callback>(
-    on_chunk: &mut Option<&'callback mut (dyn FnMut(&str) + Send + 'callback)>,
-    chunk: &str,
+fn emit_event<'callback>(
+    on_event: &mut Option<&'callback mut StreamEventHandler<'callback>>,
+    event: StreamEvent<'_>,
 ) {
-    if let Some(callback) = on_chunk.as_mut() {
-        (**callback)(chunk);
+    if let Some(callback) = on_event.as_mut() {
+        (**callback)(event);
     }
 }
 

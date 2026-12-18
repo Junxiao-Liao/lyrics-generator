@@ -77,6 +77,8 @@ fn main() {
                         model_filter_input: cx.new(|cx| text_input::TextInput::new(cx, "", "")),
                         request_timeout_input: cx.new(|cx| text_input::TextInput::new(cx, "", "")),
                         refinement_input: cx.new(|cx| text_input::TextInput::new(cx, "", "")),
+                        song_language_hint_input: cx
+                            .new(|cx| text_input::TextInput::new(cx, "", "")),
                         lyric_edit_input: cx.new(|cx| text_input::TextInput::new(cx, "", "")),
                         lyric_timestamp_input: cx.new(|cx| text_input::TextInput::new(cx, "", "")),
                         output_directory_input: cx.new(|cx| text_input::TextInput::new(cx, "", "")),

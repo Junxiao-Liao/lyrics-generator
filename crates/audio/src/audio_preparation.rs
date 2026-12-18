@@ -25,6 +25,7 @@ pub struct PreparedAudio {
     pub file_name: String,
     pub openai_input_audio_format: Option<String>,
     pub duration_milliseconds: Option<u64>,
+    pub sample_rate_hz: Option<u32>,
     pub passed_through_original: bool,
     temporary_path: Option<PathBuf>,
 }
@@ -63,6 +64,7 @@ pub fn prepare_audio_for_upload(
     {
         let bytes = std::fs::read(source_path)
             .with_context(|| format!("failed to read audio file {}", source_path.display()))?;
+        let inspection = crate::audio_inspection::inspect_audio(source_path).ok();
         return Ok(PreparedAudio {
             bytes,
             mime_type: mime_type_for_extension(&extension).to_string(),
@@ -73,9 +75,10 @@ pub fn prepare_audio_for_upload(
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| format!("audio.{extension}")),
             openai_input_audio_format: openai_audio_format(&extension),
-            duration_milliseconds: crate::audio_inspection::inspect_audio(source_path)
-                .ok()
+            duration_milliseconds: inspection
+                .as_ref()
                 .and_then(|inspection| inspection.metadata.duration_milliseconds),
+            sample_rate_hz: inspection.and_then(|inspection| inspection.sample_rate_hz),
             passed_through_original: true,
             temporary_path: None,
         });
@@ -98,14 +101,16 @@ fn transcode_for_upload(
     let file_name = format!("prepared-{}.wav", Uuid::new_v4());
     let temporary_path = temp_audio_dir.join(file_name);
     let prepared_bytes = (|| {
-        decode_audio_to_mono_wav(source_path, &temporary_path, 16_000)?;
+        let mut output_sample_rate_hz = 16_000;
+        decode_audio_to_mono_wav(source_path, &temporary_path, output_sample_rate_hz)?;
         let mut bytes = std::fs::read(&temporary_path).with_context(|| {
             format!("failed to read prepared audio {}", temporary_path.display())
         })?;
         if matches!(protocol, AudioApiProtocol::OpenAiCompatibleChatAudio)
             && bytes.len() > inline_limit
         {
-            decode_audio_to_mono_wav(source_path, &temporary_path, 8_000)?;
+            output_sample_rate_hz = 8_000;
+            decode_audio_to_mono_wav(source_path, &temporary_path, output_sample_rate_hz)?;
             bytes = std::fs::read(&temporary_path).with_context(|| {
                 format!("failed to read prepared audio {}", temporary_path.display())
             })?;
@@ -117,10 +122,10 @@ fn transcode_for_upload(
                 inline_limit / (1024 * 1024)
             );
         }
-        Ok(bytes)
+        Ok((bytes, output_sample_rate_hz))
     })();
-    let bytes = match prepared_bytes {
-        Ok(bytes) => bytes,
+    let (bytes, output_sample_rate_hz) = match prepared_bytes {
+        Ok(prepared) => prepared,
         Err(error) => {
             let _ = std::fs::remove_file(&temporary_path);
             return Err(error);
@@ -139,6 +144,7 @@ fn transcode_for_upload(
         duration_milliseconds: crate::audio_inspection::inspect_audio(source_path)
             .ok()
             .and_then(|inspection| inspection.metadata.duration_milliseconds),
+        sample_rate_hz: Some(output_sample_rate_hz),
         passed_through_original: false,
         temporary_path: Some(temporary_path),
     })
@@ -406,6 +412,7 @@ pub fn prepared_test_tone() -> PreparedAudio {
         file_name: "connection-test.wav".to_string(),
         openai_input_audio_format: Some("wav".to_string()),
         duration_milliseconds: Some(250),
+        sample_rate_hz: Some(sample_rate as u32),
         passed_through_original: false,
         temporary_path: None,
     }

@@ -4,10 +4,16 @@ use crate::ui_controls::{
     body_text, button_with_handler, caption_text, chip_with_handler, section_title, view_title,
     ButtonTone,
 };
-use gpui::{div, prelude::*, px, AnyElement, Context};
+use gpui::{
+    canvas, div, fill, prelude::*, px, AnyElement, Bounds, Context, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point,
+};
 use lyrics_runtime::updater::check_for_updates;
 use lyrics_storage::app_paths::open_url;
-use lyrics_storage::app_settings::{FontScalePreference, ThemePreference};
+use lyrics_storage::app_settings::{
+    font_scale_multiplier, ThemePreference, DEFAULT_FONT_SCALE_PERCENT, MAX_FONT_SCALE_PERCENT,
+    MIN_FONT_SCALE_PERCENT,
+};
 use lyrics_storage::localization::UiLanguage;
 
 impl LyricsGeneratorApp {
@@ -69,27 +75,6 @@ impl LyricsGeneratorApp {
             .into_any_element()
         })
         .collect::<Vec<_>>();
-        let font_chips = [
-            (FontScalePreference::Compact, self.text("font-compact")),
-            (FontScalePreference::Default, self.text("font-default")),
-            (FontScalePreference::Large, self.text("font-large")),
-        ]
-        .into_iter()
-        .map(|(preference, label)| {
-            chip_with_handler(
-                theme,
-                label,
-                self.settings.ui.font_scale == preference,
-                cx.listener(move |this, _, _, cx| {
-                    this.settings.ui.font_scale = preference;
-                    this.apply_input_theme(cx);
-                    this.persist_settings(cx);
-                    cx.notify();
-                }),
-            )
-            .into_any_element()
-        })
-        .collect::<Vec<_>>();
         settings_panel(theme, self.text("appearance"))
             .child(setting_row(
                 theme,
@@ -114,12 +99,142 @@ impl LyricsGeneratorApp {
             .child(setting_row(
                 theme,
                 self.text("font-scale"),
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(font_chips)
-                    .into_any_element(),
+                self.font_scale_control(theme, cx),
+            ))
+            .into_any_element()
+    }
+
+    fn font_scale_control(&mut self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let percent = self.settings.ui.font_scale_percent;
+        let fraction = (percent - MIN_FONT_SCALE_PERCENT) as f32
+            / (MAX_FONT_SCALE_PERCENT - MIN_FONT_SCALE_PERCENT) as f32;
+        let entity = cx.entity();
+        let slider = canvas(
+            move |_, _, _| (),
+            move |bounds, _, window, _cx| {
+                let rail_height = px(6.0);
+                let thumb_size = px(theme.scaled_control_height(14.0));
+                let rail_y = bounds.top()
+                    + px(((f32::from(bounds.size.height) - f32::from(rail_height)) / 2.0).max(0.0));
+                let rail_bounds = Bounds::new(
+                    gpui::point(bounds.left(), rail_y),
+                    gpui::size(bounds.size.width, rail_height),
+                );
+                window
+                    .paint_quad(fill(rail_bounds, theme.elevated).corner_radii(rail_height / 2.0));
+                let width = f32::from(rail_bounds.size.width);
+                if width > 0.0 && fraction > 0.0 {
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                rail_bounds.origin,
+                                gpui::size(px(width * fraction), rail_height),
+                            ),
+                            theme.accent_primary,
+                        )
+                        .corner_radii(rail_height / 2.0),
+                    );
+                }
+                let notch_fraction = (DEFAULT_FONT_SCALE_PERCENT - MIN_FONT_SCALE_PERCENT) as f32
+                    / (MAX_FONT_SCALE_PERCENT - MIN_FONT_SCALE_PERCENT) as f32;
+                let notch_width = px(2.0);
+                let notch_height = rail_height + px(4.0);
+                let notch_x = rail_bounds.left() + px(width * notch_fraction) - notch_width / 2.0;
+                let notch_y = rail_bounds.top() - px(2.0);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        gpui::point(notch_x, notch_y),
+                        gpui::size(notch_width, notch_height),
+                    ),
+                    theme.border_default,
+                ));
+                let thumb_travel = (width - f32::from(thumb_size)).max(0.0);
+                let thumb_left = rail_bounds.left() + px(thumb_travel * fraction);
+                let thumb_y = bounds.top()
+                    + px(((f32::from(bounds.size.height) - f32::from(thumb_size)) / 2.0).max(0.0));
+                let thumb_bounds = Bounds::new(
+                    gpui::point(thumb_left, thumb_y),
+                    gpui::size(thumb_size, thumb_size),
+                );
+                window.paint_quad(
+                    fill(thumb_bounds, theme.accent_primary).corner_radii(thumb_size / 2.0),
+                );
+                let fraction_at = |position: Point<Pixels>, bounds: &Bounds<Pixels>| {
+                    let width = f32::from(bounds.size.width);
+                    if width <= 0.0 {
+                        return 0.0;
+                    }
+                    (f32::from(position.x - bounds.left()) / width).clamp(0.0, 1.0)
+                };
+                window.on_mouse_event({
+                    let entity = entity.clone();
+                    move |event: &MouseDownEvent, _, _, cx| {
+                        if event.button != MouseButton::Left || !bounds.contains(&event.position) {
+                            return;
+                        }
+                        let percent = LyricsGeneratorApp::font_scale_percent_from_fraction(
+                            fraction_at(event.position, &bounds),
+                        );
+                        entity.update(cx, |app, cx| {
+                            app.font_scale_dragging = true;
+                            app.font_scale_drag_start_x = f32::from(event.position.x);
+                            app.font_scale_drag_start_percent = percent;
+                            app.font_scale_drag_width = f32::from(bounds.size.width).max(1.0);
+                            app.set_font_scale_percent(percent, false, cx);
+                        });
+                    }
+                });
+                window.on_mouse_event({
+                    let entity = entity.clone();
+                    move |event: &MouseMoveEvent, _, _, cx| {
+                        if !event.dragging() || !entity.read(cx).font_scale_dragging {
+                            return;
+                        }
+                        entity.update(cx, |app, cx| {
+                            let percent_range =
+                                (MAX_FONT_SCALE_PERCENT - MIN_FONT_SCALE_PERCENT) as f32;
+                            let offset_fraction = (f32::from(event.position.x)
+                                - app.font_scale_drag_start_x)
+                                / app.font_scale_drag_width.max(1.0);
+                            let percent = (app.font_scale_drag_start_percent as f32
+                                + offset_fraction * percent_range)
+                                .clamp(MIN_FONT_SCALE_PERCENT as f32, MAX_FONT_SCALE_PERCENT as f32)
+                                .round() as u16;
+                            app.set_font_scale_percent(percent, false, cx);
+                        });
+                    }
+                });
+                window.on_mouse_event({
+                    let entity = entity.clone();
+                    move |_: &MouseUpEvent, _, _, cx| {
+                        if entity.read(cx).font_scale_dragging {
+                            entity.update(cx, |app, cx| app.finish_font_scale_drag(cx));
+                        }
+                    }
+                });
+            },
+        )
+        .h(px(theme.scaled_control_height(24.0)))
+        .w(px(240.0 * theme.font_scale.clamp(0.85, 1.3)))
+        .flex_shrink(1.0)
+        .min_w_0()
+        .cursor(gpui::CursorStyle::PointingHand);
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(caption_text(theme, format!("{MIN_FONT_SCALE_PERCENT}%")))
+            .child(slider)
+            .child(caption_text(theme, format!("{MAX_FONT_SCALE_PERCENT}%")))
+            .child(body_text(theme, format!("{percent}%")))
+            .child(button_with_handler(
+                theme,
+                self.text("reset"),
+                ButtonTone::Ghost,
+                percent != DEFAULT_FONT_SCALE_PERCENT,
+                cx.listener(|this, _, _, cx| this.reset_font_scale_percent(cx)),
             ))
             .into_any_element()
     }
@@ -177,7 +292,12 @@ impl LyricsGeneratorApp {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().w(px(150.0)).child(caption_text(theme, label)))
+                .child(
+                    div()
+                        .w(px(150.0 * theme.font_scale.clamp(0.9, 1.4)))
+                        .flex_shrink(0.0)
+                        .child(caption_text(theme, label)),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -523,6 +643,10 @@ impl LyricsGeneratorApp {
                 self.text("request-timeout-placeholder"),
             ),
             (&self.refinement_input, self.text("follow-up-placeholder")),
+            (
+                &self.song_language_hint_input,
+                self.text("language-hint-placeholder"),
+            ),
             (&self.lyric_edit_input, self.text("lyric-edit-placeholder")),
             (
                 &self.lyric_timestamp_input,
@@ -552,7 +676,7 @@ impl LyricsGeneratorApp {
         cx: &mut Context<Self>,
     ) {
         let theme = Theme::resolve(self.settings.ui.theme, appearance);
-        let font_scale = self.settings.ui.font_scale.multiplier();
+        let font_scale = font_scale_multiplier(self.settings.ui.font_scale_percent);
         for input in [
             &self.api_endpoint_input,
             &self.api_key_input,
@@ -560,6 +684,7 @@ impl LyricsGeneratorApp {
             &self.model_filter_input,
             &self.request_timeout_input,
             &self.refinement_input,
+            &self.song_language_hint_input,
             &self.lyric_edit_input,
             &self.lyric_timestamp_input,
             &self.output_directory_input,
@@ -577,9 +702,9 @@ fn settings_panel(theme: Theme, title: impl Into<gpui::SharedString>) -> gpui::D
     div()
         .flex()
         .flex_col()
-        .gap_3()
-        .p_4()
-        .rounded(px(10.0))
+        .gap(px(theme.scaled_control_height(12.0)))
+        .p(px(theme.scaled_control_height(16.0)))
+        .rounded(px(theme.scaled_control_height(10.0)))
         .border_1()
         .border_color(theme.border_subtle)
         .bg(theme.panel)
@@ -594,7 +719,13 @@ fn setting_row(
     div()
         .flex()
         .items_center()
-        .gap_3()
-        .child(div().w(px(220.0)).child(caption_text(theme, label)))
-        .child(control)
+        .flex_wrap()
+        .gap(px(theme.scaled_control_height(12.0)))
+        .child(
+            div()
+                .w(px(180.0 * theme.font_scale.clamp(0.9, 1.4)))
+                .flex_shrink(0.0)
+                .child(caption_text(theme, label)),
+        )
+        .child(div().flex_1().min_w_0().child(control))
 }

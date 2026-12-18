@@ -1,4 +1,6 @@
 use lyrics_core::refinement::{LyricRefinementTurn, RefinementRole};
+use lyrics_core::song_metadata::SongMetadata;
+use lyrics_core::song_queue::SongGenerationHints;
 use lyrics_core::synced_lyrics::format_lrc;
 use lyrics_core::synced_lyrics::SyncedLyrics;
 
@@ -13,19 +15,96 @@ pub fn transcription_system_prompt() -> String {
     .join("\n")
 }
 
-pub fn transcription_user_prompt(duration_milliseconds: Option<u64>) -> String {
-    format!(
-        "Transcribe the attached audio according to the system instructions and return only the synchronized LRC. {}",
-        duration_instruction(duration_milliseconds)
-    )
+pub fn transcription_user_prompt(
+    duration_milliseconds: Option<u64>,
+    hints: Option<&SongGenerationHints>,
+    metadata: Option<&SongMetadata>,
+) -> String {
+    [
+        format!(
+            "Transcribe the attached audio according to the system instructions and return only the synchronized LRC. {}",
+            duration_instruction(duration_milliseconds)
+        ),
+        generation_hint_instructions(hints, metadata),
+    ]
+    .into_iter()
+    .filter(|part| !part.trim().is_empty())
+    .collect::<Vec<_>>()
+    .join("\n\n")
 }
 
-pub fn transcription_prompt(duration_milliseconds: Option<u64>) -> String {
+pub fn transcription_prompt(
+    duration_milliseconds: Option<u64>,
+    hints: Option<&SongGenerationHints>,
+    metadata: Option<&SongMetadata>,
+) -> String {
     [
         transcription_system_prompt(),
         duration_instruction(duration_milliseconds),
+        generation_hint_instructions(hints, metadata),
     ]
+    .into_iter()
+    .filter(|part| !part.trim().is_empty())
+    .collect::<Vec<_>>()
     .join("\n")
+}
+
+fn generation_hint_instructions(
+    hints: Option<&SongGenerationHints>,
+    metadata: Option<&SongMetadata>,
+) -> String {
+    let Some(hints) = hints.filter(|hints| hints.has_any_hint()) else {
+        return String::new();
+    };
+    let mut instructions = Vec::new();
+    let language_hint = hints.language_hint.trim();
+    if !language_hint.is_empty() {
+        instructions.push(format!(
+            "Language and script guidance: prioritize {language_hint}. Keep any code-switched phrases in their original language and script."
+        ));
+    }
+    if hints.include_track_metadata {
+        if let Some(metadata_instruction) = metadata.and_then(track_metadata_instruction) {
+            instructions.push(metadata_instruction);
+        }
+    }
+    if let Some(reference_lyrics) = hints
+        .reference_lyrics
+        .as_deref()
+        .map(str::trim)
+        .filter(|lyrics| !lyrics.is_empty())
+    {
+        instructions.push(format!(
+            "Reference lyrics alignment guidance: use the following reference lyrics as the textual ground truth and align each [mm:ss.xx] timestamp to the actual vocal onset in the audio. Choruses and repeated sections in the audio may repeat lines from the reference text; emit every sung repetition with its own timestamp and skip purely instrumental parts. Preserve the exact script and wording of the reference lyrics unless the audio clearly sings a different word.\nReference lyrics:\n{reference_lyrics}"
+        ));
+    }
+    instructions.join("\n\n")
+}
+
+fn track_metadata_instruction(metadata: &SongMetadata) -> Option<String> {
+    let details = [
+        metadata
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(|title| format!("title={title}")),
+        metadata
+            .artist
+            .as_deref()
+            .map(str::trim)
+            .filter(|artist| !artist.is_empty())
+            .map(|artist| format!("artist={artist}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    (!details.is_empty()).then(|| {
+        format!(
+            "Track metadata context (for reference only; trust the audio if they differ): {}.",
+            details.join(", ")
+        )
+    })
 }
 
 fn duration_instruction(duration_milliseconds: Option<u64>) -> String {
@@ -46,11 +125,20 @@ pub fn refinement_prompt(
     critique: &str,
     refinement_history: &[LyricRefinementTurn],
     duration_milliseconds: Option<u64>,
+    hints: Option<&SongGenerationHints>,
+    metadata: Option<&SongMetadata>,
 ) -> String {
     format!(
         "{}\n\n{}",
         transcription_system_prompt(),
-        refinement_user_prompt(lyrics, critique, refinement_history, duration_milliseconds)
+        refinement_user_prompt(
+            lyrics,
+            critique,
+            refinement_history,
+            duration_milliseconds,
+            hints,
+            metadata
+        )
     )
 }
 
@@ -59,6 +147,8 @@ pub fn refinement_user_prompt(
     critique: &str,
     refinement_history: &[LyricRefinementTurn],
     duration_milliseconds: Option<u64>,
+    hints: Option<&SongGenerationHints>,
+    metadata: Option<&SongMetadata>,
 ) -> String {
     let current_lrc = format_lrc(lyrics, None);
     let history = if refinement_history.is_empty() {
@@ -77,11 +167,18 @@ pub fn refinement_user_prompt(
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let hint_instructions = generation_hint_instructions(hints, metadata);
+    let hint_section = if hint_instructions.is_empty() {
+        String::new()
+    } else {
+        format!("Generation context to preserve:\n{hint_instructions}\n\n")
+    };
     format!(
-        "Current canonical LRC, including all manual edits:\n{}\n\nPrior refinement history:\n{}\n\nNew user critique:\n{}\n\n{}\nReturn the complete revised LRC only. Preserve unaffected lines, apply the requested corrections, and do not explain changes.",
+        "Current canonical LRC, including all manual edits:\n{}\n\nPrior refinement history:\n{}\n\nNew user critique:\n{}\n\n{}{}\nReturn the complete revised LRC only. Preserve unaffected lines, apply the requested corrections, and do not explain changes.",
         current_lrc,
         history,
         critique.trim(),
+        hint_section,
         duration_instruction(duration_milliseconds)
     )
 }

@@ -1,13 +1,13 @@
 use crate::app_view::{AppTab, LyricsGeneratorApp};
-use crate::theme::{with_alpha, Theme};
+use crate::theme::Theme;
 use crate::ui_controls::{
-    body_text, button_with_handler, caption_text, section_title, status_badge,
-    truncate_middle_for_width, ButtonTone,
+    body_text, button_with_handler, caption_text, status_badge, truncate_middle_for_width,
+    ButtonTone,
 };
 use crate::workspace::{queue_status_label, song_display_name, WorkspaceStep};
 use gpui::{div, prelude::*, px, AnyElement, Context};
 use lyrics_core::api_provider::AudioApiProtocol;
-use lyrics_core::song_queue::SongQueueStatus;
+use lyrics_core::song_queue::{SongQueueItem, SongQueueStatus};
 use lyrics_core::synced_lyrics::{extract_lrc_payload, parse_lrc};
 
 impl LyricsGeneratorApp {
@@ -60,7 +60,7 @@ impl LyricsGeneratorApp {
                     .child(
                         div()
                             .id("generate-model-summary")
-                            .h(px(30.0))
+                            .h(px(theme.scaled_control_height(30.0)))
                             .px_3()
                             .flex()
                             .items_center()
@@ -143,6 +143,13 @@ impl LyricsGeneratorApp {
                         " · {} {}",
                         streamed_lines,
                         self.text("lines-count")
+                    ));
+                }
+                if matches!(song.status, SongQueueStatus::Thinking) {
+                    status_detail.push_str(&format!(
+                        " · {} {}",
+                        song.streamed_reasoning.chars().count(),
+                        self.text("chars-count")
                     ));
                 }
                 div()
@@ -236,7 +243,7 @@ impl LyricsGeneratorApp {
             })
             .collect::<Vec<_>>();
         div()
-            .w(px(290.0))
+            .w(px(290.0 * theme.font_scale.clamp(1.0, 1.35)))
             .flex_shrink(0.0)
             .h_full()
             .border_r_1()
@@ -260,70 +267,79 @@ impl LyricsGeneratorApp {
         let Some(song) = self.selected_song().cloned() else {
             return div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(caption_text(theme, self.text("select-song-to-monitor")))
+                .overflow_hidden()
+                .child(caption_text(theme, self.text("no-song-selected")))
                 .into_any_element();
         };
-        let song_id = song.id;
+        self.selected_live_stream_panel(theme, cx, song)
+    }
+
+    fn selected_live_stream_panel(
+        &mut self,
+        theme: Theme,
+        cx: &mut Context<Self>,
+        song: SongQueueItem,
+    ) -> AnyElement {
         let active = generation_job_cancellable(&song.status, self.batch_runner.is_active());
+        let song_id = song.id;
         let elapsed = self
             .generation_elapsed_label(song_id)
-            .map(|seconds| format!("{seconds}s"))
+            .map(|seconds| format!("· {seconds}s"))
             .unwrap_or_default();
         let partial_lyrics_available = extract_lrc_payload(&song.streamed_output)
             .and_then(|payload| parse_lrc(&payload).ok())
             .is_some_and(|lyrics| !lyrics.lines.is_empty());
-        let output_body: AnyElement = if let SongQueueStatus::Failed(error) = &song.status {
+        let failure_message = match &song.status {
+            SongQueueStatus::Failed(message) => Some(message.clone()),
+            _ => None,
+        };
+        let output_empty = song.streamed_output.is_empty();
+        let thinking_fill_available_space = output_empty
+            && song.status == SongQueueStatus::Thinking
+            && self.thinking_panel_expanded;
+        let waiting_key = if !active {
+            "stream-output-empty"
+        } else if song.status == SongQueueStatus::Thinking {
+            "waiting-after-reasoning"
+        } else if self.active_profile().is_some_and(|profile| {
+            matches!(
+                profile.protocol,
+                AudioApiProtocol::OpenAiCompatibleTranscription
+            )
+        }) {
+            "waiting-for-transcription"
+        } else {
+            "waiting-for-stream"
+        };
+        let output_body = if let Some(message) = failure_message {
             div()
-                .m_3()
-                .p_4()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(theme.status_error)
-                .bg(with_alpha(theme.status_error, 0.08))
+                .flex_1()
                 .flex()
                 .flex_col()
-                .gap_3()
-                .child(section_title(theme, self.text("generation-failed")))
-                .child(body_text(theme, error.clone()))
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .p_6()
+                .child(caption_text(theme, self.text("generation-failed")))
                 .child(
                     div()
-                        .flex()
-                        .gap_2()
-                        .child(button_with_handler(
-                            theme,
-                            self.text("retry"),
-                            ButtonTone::Primary,
-                            !self.batch_runner.is_active(),
-                            cx.listener(move |this, _, _, cx| this.generate_song(song_id, cx)),
-                        ))
-                        .child(button_with_handler(
-                            theme,
-                            self.text("open-config"),
-                            ButtonTone::Secondary,
-                            true,
-                            cx.listener(|this, _, _, cx| {
-                                this.active_tab = AppTab::ModelsApi;
-                                cx.notify();
-                            }),
-                        )),
+                        .text_size(px(theme.scaled_font_size(12.0)))
+                        .text_color(theme.status_error)
+                        .child(message),
                 )
+                .child(button_with_handler(
+                    theme,
+                    self.text("retry"),
+                    ButtonTone::Secondary,
+                    !self.batch_runner.is_active(),
+                    cx.listener(move |this, _, _, cx| this.generate_song(song_id, cx)),
+                ))
                 .into_any_element()
-        } else if song.streamed_output.is_empty() {
-            let waiting_key = if !active {
-                "stream-output-empty"
-            } else if self.active_profile().is_some_and(|profile| {
-                matches!(
-                    profile.protocol,
-                    AudioApiProtocol::OpenAiCompatibleTranscription
-                )
-            }) {
-                "waiting-for-transcription"
-            } else {
-                "waiting-for-stream"
-            };
+        } else if output_empty {
             div()
                 .flex_1()
                 .flex()
@@ -399,6 +415,11 @@ impl LyricsGeneratorApp {
                         }),
                     )),
             )
+            .when_some(
+                self.generation_diagnostics_strip(theme, &song),
+                |element, diagnostics| element.child(diagnostics),
+            )
+            .child(self.generation_hints_panel(theme, cx, &song))
             .when(
                 matches!(song.status, SongQueueStatus::Cancelled),
                 |element| {
@@ -439,13 +460,368 @@ impl LyricsGeneratorApp {
             )
             .child(
                 div()
-                    .id("live-stream-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.stream_scroll_handle)
-                    .child(output_body),
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .when(
+                        !song.streamed_reasoning.is_empty()
+                            || song.status == SongQueueStatus::Thinking,
+                        |element| {
+                            element.child(self.thinking_stream_panel(
+                                theme,
+                                cx,
+                                &song,
+                                thinking_fill_available_space,
+                            ))
+                        },
+                    )
+                    .child(
+                        div()
+                            .id("live-stream-scroll")
+                            .when(!thinking_fill_available_space, |element| {
+                                element.flex_1().min_h_0()
+                            })
+                            .overflow_y_scroll()
+                            .track_scroll(&self.stream_scroll_handle)
+                            .child(output_body),
+                    ),
             )
+            .into_any_element()
+    }
+
+    fn generation_diagnostics_strip(
+        &self,
+        theme: Theme,
+        song: &SongQueueItem,
+    ) -> Option<AnyElement> {
+        let diagnostics = song.generation_diagnostics.as_ref()?;
+        let transport = if diagnostics.passed_through_original {
+            self.text("diagnostics-passthrough")
+        } else {
+            self.text("diagnostics-transcoded")
+        };
+        let mut parts = vec![format!(
+            "{}: {} · {} · {}",
+            self.text("diagnostics-audio"),
+            format_diagnostics_size(diagnostics.prepared_size_bytes),
+            diagnostics.prepared_format.to_uppercase(),
+            transport
+        )];
+        if let Some(sample_rate_hz) = diagnostics.prepared_sample_rate_hz {
+            parts.push(format_sample_rate(sample_rate_hz));
+        }
+        if let Some(finish_reason) = &diagnostics.finish_reason {
+            parts.push(format!(
+                "{}: {finish_reason}",
+                self.text("diagnostics-finish")
+            ));
+        }
+        let abnormal_finish = diagnostics
+            .finish_reason
+            .as_deref()
+            .is_some_and(|finish_reason| !finish_reason.eq_ignore_ascii_case("stop"));
+        Some(
+            div()
+                .flex_shrink(0.0)
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border_subtle)
+                .bg(theme.panel)
+                .text_size(px(theme.scaled_font_size(11.0)))
+                .text_color(if abnormal_finish {
+                    theme.status_warning
+                } else {
+                    theme.text_muted
+                })
+                .child(parts.join(" · "))
+                .into_any_element(),
+        )
+    }
+
+    fn thinking_stream_panel(
+        &mut self,
+        theme: Theme,
+        cx: &mut Context<Self>,
+        song: &SongQueueItem,
+        fill_available_space: bool,
+    ) -> AnyElement {
+        let expanded = self.thinking_panel_expanded;
+        let fill_available_space = fill_available_space && expanded;
+        let character_count = song.streamed_reasoning.chars().count();
+        let toggle_label = if expanded {
+            self.text("hide-reasoning")
+        } else {
+            self.text("show-reasoning")
+        };
+        div()
+            .when(fill_available_space, |element| element.flex_1().min_h_0())
+            .when(!fill_available_space, |element| element.flex_shrink(0.0))
+            .border_b_1()
+            .border_color(theme.border_subtle)
+            .bg(theme.panel)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("thinking-panel-header")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.thinking_panel_expanded = !this.thinking_panel_expanded;
+                        cx.notify();
+                    }))
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(body_text(theme, self.text("model-reasoning")))
+                            .child(status_badge(
+                                theme,
+                                queue_status_label(self, &song.status),
+                                theme.status_warning,
+                            )),
+                    )
+                    .child(caption_text(
+                        theme,
+                        format!(
+                            "{} {} · {}",
+                            character_count,
+                            self.text("chars-count"),
+                            toggle_label
+                        ),
+                    )),
+            )
+            .when(expanded, |element| {
+                element.child(
+                    div()
+                        .id("thinking-stream-scroll")
+                        .when(fill_available_space, |element| element.flex_1().min_h_0())
+                        .when(!fill_available_space, |element| element.max_h(px(200.0)))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.reasoning_scroll_handle)
+                        .px_3()
+                        .pb_3()
+                        .child(
+                            div()
+                                .font_family("monospace")
+                                .text_size(px(theme.scaled_font_size(12.0)))
+                                .line_height(px(theme.scaled_font_size(17.0)))
+                                .text_color(theme.text_muted)
+                                .child(if song.streamed_reasoning.is_empty() {
+                                    self.text("thinking").to_string()
+                                } else {
+                                    song.streamed_reasoning.clone()
+                                }),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn generation_hints_panel(
+        &mut self,
+        theme: Theme,
+        cx: &mut Context<Self>,
+        song: &SongQueueItem,
+    ) -> AnyElement {
+        let expanded = self.generation_hints_panel_expanded;
+        let editable = !song.status.is_actively_generating();
+        let hints_active = song.generation_hints.has_any_hint();
+        let language_control = if editable {
+            self.song_language_hint_input.clone().into_any_element()
+        } else {
+            div()
+                .h(px(24.0 * theme.font_scale + 8.0))
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(theme.border_subtle)
+                .bg(theme.elevated)
+                .text_color(theme.text_muted)
+                .text_size(px(theme.scaled_font_size(13.0)))
+                .child(if song.generation_hints.language_hint.is_empty() {
+                    self.text("language-hint-placeholder").to_string()
+                } else {
+                    song.generation_hints.language_hint.clone()
+                })
+                .into_any_element()
+        };
+        let reference_info = song
+            .generation_hints
+            .reference_lyrics
+            .as_deref()
+            .map(reference_lyrics_preview);
+        let track_metadata_preview = track_metadata_preview(song);
+        let track_metadata_available = track_metadata_preview.is_some();
+        div()
+            .flex_shrink(0.0)
+            .border_b_1()
+            .border_color(theme.border_subtle)
+            .bg(theme.panel)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("generation-hints-header")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.generation_hints_panel_expanded =
+                            !this.generation_hints_panel_expanded;
+                        cx.notify();
+                    }))
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(body_text(theme, self.text("generation-hints")))
+                    .when(hints_active, |element| {
+                        element.child(status_badge(
+                            theme,
+                            self.text("hints-active"),
+                            theme.accent_primary,
+                        ))
+                    })
+                    .child(div().flex_1())
+                    .child(caption_text(
+                        theme,
+                        if expanded {
+                            self.text("hide-reasoning")
+                        } else {
+                            self.text("show-reasoning")
+                        },
+                    )),
+            )
+            .when(expanded, |element| {
+                element.child(
+                    div()
+                        .px_3()
+                        .pb_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(caption_text(theme, self.text("language-hint")))
+                                .child(language_control),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(button_with_handler(
+                                    theme,
+                                    self.text("include-track-metadata"),
+                                    if song.generation_hints.include_track_metadata {
+                                        ButtonTone::Primary
+                                    } else {
+                                        ButtonTone::Secondary
+                                    },
+                                    editable && track_metadata_available,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_selected_track_metadata_hint(cx)
+                                    }),
+                                ))
+                                .child(caption_text(
+                                    theme,
+                                    track_metadata_preview.unwrap_or_else(|| {
+                                        self.text("no-track-metadata").to_string()
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(caption_text(theme, self.text("reference-lyrics")))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(button_with_handler(
+                                            theme,
+                                            self.text("paste-reference-lyrics"),
+                                            ButtonTone::Secondary,
+                                            editable,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.paste_reference_lyrics(cx)
+                                            }),
+                                        ))
+                                        .child(button_with_handler(
+                                            theme,
+                                            self.text("load-reference-lyrics"),
+                                            ButtonTone::Secondary,
+                                            editable,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.load_reference_lyrics_file(cx)
+                                            }),
+                                        ))
+                                        .child(button_with_handler(
+                                            theme,
+                                            self.text("clear-reference-lyrics"),
+                                            ButtonTone::Ghost,
+                                            editable && reference_info.is_some(),
+                                            cx.listener(|this, _, _, cx| {
+                                                this.clear_reference_lyrics(cx)
+                                            }),
+                                        )),
+                                )
+                                .when_some(
+                                    reference_info,
+                                    |element, (lines, characters, preview)| {
+                                        element
+                                            .child(caption_text(
+                                                theme,
+                                                format!(
+                                                    "{} {} · {} {}",
+                                                    lines,
+                                                    self.text("reference-lyrics-loaded"),
+                                                    characters,
+                                                    self.text("chars-count")
+                                                ),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .id("reference-lyrics-preview-scroll")
+                                                    .p_2()
+                                                    .rounded(px(6.0))
+                                                    .bg(theme.canvas)
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .max_h(px(120.0))
+                                                    .overflow_y_scroll()
+                                                    .font_family("monospace")
+                                                    .text_size(px(theme.scaled_font_size(11.0)))
+                                                    .line_height(px(theme.scaled_font_size(15.0)))
+                                                    .text_color(theme.text_muted)
+                                                    .child(preview),
+                                            )
+                                    },
+                                ),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -461,6 +837,54 @@ fn generation_job_cancellable(status: &SongQueueStatus, batch_active: bool) -> b
         status,
         SongQueueStatus::PreparingAudio
             | SongQueueStatus::WaitingForModel
+            | SongQueueStatus::Thinking
             | SongQueueStatus::StreamingLyrics
     ) || (batch_active && matches!(status, SongQueueStatus::Queued))
+}
+fn track_metadata_preview(song: &SongQueueItem) -> Option<String> {
+    let artist = song
+        .metadata
+        .artist
+        .as_deref()
+        .map(str::trim)
+        .filter(|artist| !artist.is_empty());
+    let title = song
+        .metadata
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty());
+    match (artist, title) {
+        (Some(artist), Some(title)) => Some(format!("{artist} - {title}")),
+        (Some(artist), None) => Some(artist.to_string()),
+        (None, Some(title)) => Some(title.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn reference_lyrics_preview(text: &str) -> (usize, usize, String) {
+    let lines = text.lines().count();
+    let characters = text.chars().count();
+    let mut preview = text.lines().take(5).collect::<Vec<_>>().join("\n");
+    if lines > 5 {
+        preview.push('\n');
+        preview.push('…');
+    }
+    (lines, characters, preview)
+}
+
+fn format_sample_rate(sample_rate_hz: u32) -> String {
+    if sample_rate_hz.is_multiple_of(1000) {
+        format!("{} kHz", sample_rate_hz / 1000)
+    } else {
+        format!("{:.1} kHz", sample_rate_hz as f32 / 1000.0)
+    }
+}
+
+fn format_diagnostics_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f32 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.0} KiB", bytes as f32 / 1024.0)
+    }
 }
