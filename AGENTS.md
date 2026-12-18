@@ -14,5 +14,7 @@ CI-n-Misc
 - ensure no comments in code
 - ensure no unit tests
 - always have and CI e2e
-- release rule: branch start with `release`, use what after the term as release name
+- branch & release rule
+    - `main` is the working branch; never work directly on a release branch
+    - release branch starts with `release/` (always created from `main`); use what follows `release/` as the release name
 - always commit with details, and without agent attribution
