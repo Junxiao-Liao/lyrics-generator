@@ -2,18 +2,22 @@ use base64::Engine;
 use lyrics_audio::audio_preparation::{
     prepare_audio_for_upload, prepared_test_tone, DEFAULT_INLINE_LIMIT_BYTES,
 };
-use lyrics_audio::lyric_embedding::embed_synced_lyrics;
+use lyrics_audio::lyric_embedding::export_song_lyrics;
 use lyrics_core::api_provider::{ApiProviderPreset, ApiProviderProfile};
 use lyrics_core::output_file_naming::{
     output_file_name_pattern_is_valid, render_output_file_name, DEFAULT_OUTPUT_FILE_NAME_PATTERN,
 };
 use lyrics_core::song_metadata::SongMetadata;
-use lyrics_core::song_queue::{EmbeddingPreferences, SongQueueItem, SongQueueStatus};
+use lyrics_core::song_queue::{
+    AudioEmbeddingTarget, ExportPreferences, SongQueueItem, SongQueueStatus,
+};
 use lyrics_core::synced_lyrics::{
     format_lrc, format_lrc_timestamp, format_plain_text, parse_lrc, SyncedLyricLine, SyncedLyrics,
 };
 use lyrics_runtime::api_keys::{ApiKeySource, ResolvedApiKey};
-use lyrics_runtime::audio_api::{refine_audio_lyrics, transcribe_audio};
+use lyrics_runtime::audio_api::{
+    refine_audio_lyrics, transcribe_audio, LyricRefinementRequest, StreamChunkHandler,
+};
 use lyrics_runtime::batch::BatchRunnerHandle;
 use lyrics_runtime::model_catalog::discover_audio_models;
 use lyrics_runtime::updater::{
@@ -24,6 +28,7 @@ use lyrics_runtime::updater::{
 use lyrics_storage::app_paths::{AppPaths, StorageMode};
 use lyrics_storage::app_settings::{load_settings, save_settings, AppSettings};
 use lyrics_storage::application_log::{append_application_log, redact_application_log_message};
+use lyrics_storage::secret_store;
 use serde_json::json;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -123,7 +128,7 @@ fn openai_chat_audio_sends_real_audio_bytes_and_returns_lrc() {
     profile.selected_model_id = "audio-chat-test".to_string();
     let key = test_key();
     let lyrics =
-        transcribe_audio(&profile, Some(&key), &prepared, None).expect("chat transcription");
+        transcribe_audio(&profile, Some(&key), &prepared, None, None).expect("chat transcription");
     assert_eq!(lyrics.lines.len(), 2);
     assert_eq!(lyrics.lines[0].text, "first line");
     let request = requests.recv().expect("recorded request");
@@ -166,11 +171,11 @@ fn openai_chat_audio_sends_real_audio_bytes_and_returns_lrc() {
         request_headers.contains("http-referer: https://github.com/junxiao-liao/lyrics-generator")
     );
     let original_audio_bytes = std::fs::read(&audio_path).expect("read original audio");
-    let embedded = embed_synced_lyrics(
+    let embedded = export_song_lyrics(
         &audio_path,
         &SongMetadata::unknown_for_path(&audio_path),
         &lyrics,
-        &EmbeddingPreferences::default(),
+        &ExportPreferences::default(),
     )
     .expect("embed transcription in place");
     let backup_path = embedded.backup_path.expect("backup path");
@@ -214,8 +219,8 @@ fn gemini_uses_inline_audio_and_transports_key_in_header() {
     profile.base_url = base_url;
     profile.selected_model_id = "gemini-audio-test".to_string();
     let key = test_key();
-    let lyrics =
-        transcribe_audio(&profile, Some(&key), &prepared, None).expect("Gemini transcription");
+    let lyrics = transcribe_audio(&profile, Some(&key), &prepared, None, None)
+        .expect("Gemini transcription");
     assert_eq!(lyrics.lines[0].text, "gemini lyric");
     let request = requests.recv().expect("recorded request");
     let request_text = String::from_utf8_lossy(&request);
@@ -265,8 +270,8 @@ fn transcription_api_sends_multipart_audio_without_forcing_language() {
     profile.base_url = base_url;
     profile.selected_model_id = "whisper-test".to_string();
     let key = test_key();
-    let lyrics =
-        transcribe_audio(&profile, Some(&key), &prepared, None).expect("transcription API result");
+    let lyrics = transcribe_audio(&profile, Some(&key), &prepared, None, None)
+        .expect("transcription API result");
     assert_eq!(lyrics.lines.len(), 2);
     assert_eq!(lyrics.detected_language.as_deref(), Some("english"));
     assert_eq!(lyrics.lines[1].start_milliseconds, 1250);
@@ -313,8 +318,8 @@ fn transcription_api_falls_back_to_json_when_verbose_format_is_rejected() {
     profile.base_url = base_url;
     profile.selected_model_id = "json-only-transcription-test".to_string();
     let key = test_key();
-    let lyrics =
-        transcribe_audio(&profile, Some(&key), &prepared, None).expect("json fallback result");
+    let lyrics = transcribe_audio(&profile, Some(&key), &prepared, None, None)
+        .expect("json fallback result");
     assert_eq!(lyrics.lines[0].text, "fallback lyric");
     assert_eq!(lyrics.lines[0].start_milliseconds, 250);
     let first_request =
@@ -326,6 +331,719 @@ fn transcription_api_falls_back_to_json_when_verbose_format_is_rejected() {
     assert!(second_request.contains("\"json\"") || second_request.contains("json\r\n"));
     assert!(!second_request.contains("timestamp_granularities[]"));
     server.join().expect("server thread");
+}
+
+#[test]
+fn openai_chat_audio_streams_sse_chunks_with_keepalive_comments() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::OpenAiCompatibleChatAudio,
+        temporary.path(),
+    )
+    .expect("prepare audio");
+    let (base_url, requests, server) = start_streaming_mock_server(1, move |_, stream| {
+        write_sse_headers(stream);
+        write_sse_comment(stream, "OPENROUTER PROCESSING");
+        write_openai_sse_delta(stream, "[00:01.00]first ");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        write_sse_comment(stream, "OPENROUTER PROCESSING");
+        write_openai_sse_delta(stream, "line\n[00:02.50]second line");
+        write_sse_payload(stream, "[DONE]");
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::OpenRouter);
+    profile.base_url = base_url;
+    profile.selected_model_id = "audio-chat-test".to_string();
+    let key = test_key();
+    let mut streamed_chunks = Vec::new();
+    let lyrics = {
+        let mut chunk_callback = |chunk: &str| streamed_chunks.push(chunk.to_string());
+        let chunk_callback: &mut StreamChunkHandler<'_> = &mut chunk_callback;
+        transcribe_audio(&profile, Some(&key), &prepared, None, Some(chunk_callback))
+            .expect("streaming chat transcription")
+    };
+    assert_eq!(lyrics.lines.len(), 2);
+    assert_eq!(lyrics.lines[0].text, "first line");
+    assert_eq!(
+        streamed_chunks,
+        vec![
+            "[00:01.00]first ".to_string(),
+            "line\n[00:02.50]second line".to_string()
+        ]
+    );
+    let request = requests.recv().expect("recorded streaming request");
+    let body = request_body_json(&request);
+    assert_eq!(
+        body.get("stream").and_then(|value| value.as_bool()),
+        Some(true)
+    );
+    let headers = String::from_utf8_lossy(&request).to_ascii_lowercase();
+    assert!(headers.contains("accept: text/event-stream, application/json"));
+    server.join().expect("streaming server");
+}
+
+#[test]
+fn openai_chat_audio_falls_back_when_server_returns_non_streaming_json() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::OpenAiCompatibleChatAudio,
+        temporary.path(),
+    )
+    .expect("prepare audio");
+    let (base_url, requests, server) = start_mock_server(1, move |_| {
+        json_response(json!({
+            "choices": [{
+                "message": {
+                    "content": [
+                        { "type": "text", "text": "[00:01.00]json fallback line" }
+                    ]
+                }
+            }]
+        }))
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = base_url;
+    profile.selected_model_id = "audio-chat-test".to_string();
+    let key = test_key();
+    let mut streamed_chunks = Vec::new();
+    let lyrics = {
+        let mut chunk_callback = |chunk: &str| streamed_chunks.push(chunk.to_string());
+        let chunk_callback: &mut StreamChunkHandler<'_> = &mut chunk_callback;
+        transcribe_audio(&profile, Some(&key), &prepared, None, Some(chunk_callback))
+            .expect("non-streaming JSON fallback")
+    };
+    assert_eq!(lyrics.lines[0].text, "json fallback line");
+    assert_eq!(streamed_chunks.len(), 1);
+    let body = request_body_json(&requests.recv().expect("recorded request"));
+    assert_eq!(
+        body.get("stream").and_then(|value| value.as_bool()),
+        Some(true)
+    );
+    server.join().expect("server thread");
+}
+
+#[test]
+fn openai_chat_audio_surfaces_inline_sse_provider_error() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::OpenAiCompatibleChatAudio,
+        temporary.path(),
+    )
+    .expect("prepare audio");
+    let (base_url, _requests, server) = start_streaming_mock_server(1, move |_, stream| {
+        write_sse_headers(stream);
+        write_sse_payload(
+            stream,
+            &json!({ "error": { "message": "upstream audio decode failed" } }).to_string(),
+        );
+        write_sse_payload(stream, "[DONE]");
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = base_url;
+    profile.selected_model_id = "audio-chat-test".to_string();
+    let error = transcribe_audio(&profile, Some(&test_key()), &prepared, None, None)
+        .expect_err("inline provider error must fail transcription");
+    assert!(format!("{error:#}").contains("upstream audio decode failed"));
+    server.join().expect("streaming server");
+}
+
+#[test]
+fn streaming_transcription_cancels_immediately_on_infinite_loop() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::OpenAiCompatibleChatAudio,
+        temporary.path(),
+    )
+    .expect("prepare audio");
+    let (base_url, _requests, server) = start_streaming_mock_server(1, move |_, stream| {
+        write_sse_headers(stream);
+        while write_openai_sse_delta(stream, "[00:01.00]loop\n") {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = base_url;
+    profile.selected_model_id = "audio-chat-test".to_string();
+    let cancellation = std::sync::atomic::AtomicBool::new(false);
+    let mut chunk_count = 0usize;
+    let started = std::time::Instant::now();
+    let result = {
+        let mut chunk_callback = |_: &str| {
+            chunk_count += 1;
+            if chunk_count >= 3 {
+                cancellation.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let chunk_callback: &mut StreamChunkHandler<'_> = &mut chunk_callback;
+        transcribe_audio(
+            &profile,
+            Some(&test_key()),
+            &prepared,
+            Some(&cancellation),
+            Some(chunk_callback),
+        )
+    };
+    let elapsed = started.elapsed();
+    let error = result.expect_err("infinite stream must be cancelled");
+    assert!(format!("{error:#}").contains("operation cancelled"));
+    assert!(elapsed < std::time::Duration::from_secs(1));
+    assert!(chunk_count >= 3);
+    server.join().expect("streaming server");
+}
+
+#[test]
+fn streaming_transcription_aborts_on_runaway_size_limit() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::OpenAiCompatibleChatAudio,
+        temporary.path(),
+    )
+    .expect("prepare audio");
+    let oversized_delta = "x".repeat(8 * 1024);
+    let (base_url, _requests, server) = start_streaming_mock_server(1, move |_, stream| {
+        write_sse_headers(stream);
+        while write_openai_sse_delta(stream, &oversized_delta) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = base_url;
+    profile.selected_model_id = "audio-chat-test".to_string();
+    let mut streamed_byte_count = 0usize;
+    let started = std::time::Instant::now();
+    let result = {
+        let mut chunk_callback = |chunk: &str| streamed_byte_count += chunk.len();
+        let chunk_callback: &mut StreamChunkHandler<'_> = &mut chunk_callback;
+        transcribe_audio(
+            &profile,
+            Some(&test_key()),
+            &prepared,
+            None,
+            Some(chunk_callback),
+        )
+    };
+    let error = result.expect_err("runaway stream must hit the safety cap");
+    assert!(format!("{error:#}").contains("exceeded safety limit"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    assert!(streamed_byte_count <= lyrics_runtime::sse_stream::MAX_STREAMED_RESPONSE_BYTES);
+    server.join().expect("streaming server");
+}
+
+#[test]
+fn streaming_idle_timeout_allows_slow_active_stream_and_fails_stalled_stream() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::OpenAiCompatibleChatAudio,
+        temporary.path(),
+    )
+    .expect("prepare audio");
+    let (active_base_url, _active_requests, active_server) =
+        start_streaming_mock_server(1, move |_, stream| {
+            write_sse_headers(stream);
+            for chunk in ["[00:01.00]slow but active stream\n", "[00:02.00]", "done"] {
+                std::thread::sleep(std::time::Duration::from_secs(6));
+                if !write_openai_sse_delta(stream, chunk) {
+                    return;
+                }
+            }
+            write_sse_payload(stream, "[DONE]");
+        });
+    let (stalled_base_url, _stalled_requests, stalled_server) =
+        start_streaming_mock_server(1, move |_, stream| {
+            write_sse_headers(stream);
+            std::thread::sleep(std::time::Duration::from_secs(25));
+        });
+    let attempt_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handler_attempt_count = attempt_count.clone();
+    let (retry_base_url, retry_requests, retry_server) =
+        start_streaming_mock_server(2, move |_, stream| {
+            let attempt = handler_attempt_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if attempt == 0 {
+                std::thread::sleep(std::time::Duration::from_secs(17));
+                return;
+            }
+            write_sse_headers(stream);
+            write_openai_sse_delta(stream, "[00:01.00]retry succeeded");
+            write_sse_payload(stream, "[DONE]");
+        });
+    let mut active_profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    active_profile.base_url = active_base_url;
+    active_profile.selected_model_id = "audio-chat-test".to_string();
+    active_profile.request_timeout_seconds = 15;
+    let mut stalled_profile = active_profile.clone();
+    stalled_profile.base_url = stalled_base_url;
+    let mut retry_profile = active_profile.clone();
+    retry_profile.base_url = retry_base_url;
+    let key = test_key();
+    let prepared = &prepared;
+    let key = &key;
+    let (active_result, stalled_result, retry_result) = std::thread::scope(|scope| {
+        let active = scope.spawn(|| {
+            let started = std::time::Instant::now();
+            let result = transcribe_audio(&active_profile, Some(key), prepared, None, None);
+            (result, started.elapsed())
+        });
+        let stalled = scope.spawn(|| {
+            let started = std::time::Instant::now();
+            let result = transcribe_audio(&stalled_profile, Some(key), prepared, None, None);
+            (result, started.elapsed())
+        });
+        let retry =
+            scope.spawn(|| transcribe_audio(&retry_profile, Some(key), prepared, None, None));
+        (
+            active.join().expect("active stream thread"),
+            stalled.join().expect("stalled stream thread"),
+            retry.join().expect("retry stream thread"),
+        )
+    });
+    let (active_lyrics, active_elapsed) = active_result;
+    let active_lyrics =
+        active_lyrics.expect("slow but active stream must not hit the idle timeout");
+    assert!(active_elapsed > std::time::Duration::from_secs(15));
+    assert_eq!(active_lyrics.lines.len(), 2);
+    active_server.join().expect("active streaming server");
+
+    let (stalled_error, stalled_elapsed) = stalled_result;
+    let stalled_error = stalled_error.expect_err("stalled stream must hit the idle timeout");
+    assert!(format!("{stalled_error:#}")
+        .to_ascii_lowercase()
+        .contains("timed out"));
+    assert!(stalled_elapsed < std::time::Duration::from_secs(18));
+    stalled_server.join().expect("stalled streaming server");
+
+    let retry_lyrics = retry_result.expect("pre-header timeout should be retried");
+    assert_eq!(retry_lyrics.lines[0].text, "retry succeeded");
+    assert!(retry_requests.recv().is_ok());
+    assert!(retry_requests.recv().is_ok());
+    retry_server.join().expect("retry streaming server");
+}
+
+#[test]
+fn gemini_streams_sse_candidates_and_supports_cancellation() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::GoogleGeminiNative,
+        temporary.path(),
+    )
+    .expect("prepare audio");
+    let attempt_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handler_attempt_count = attempt_count.clone();
+    let (base_url, requests, server) = start_streaming_mock_server(2, move |_, stream| {
+        let attempt = handler_attempt_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        write_sse_headers(stream);
+        if attempt == 0 {
+            write_gemini_sse_delta(stream, "[00:00.50]gemini ");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            write_gemini_sse_delta(stream, "streaming lyric");
+            write_sse_payload(stream, "[DONE]");
+        } else {
+            while write_gemini_sse_delta(stream, "[00:01.00]loop\n") {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomGemini);
+    profile.base_url = base_url;
+    profile.selected_model_id = "gemini-audio-test".to_string();
+    let key = test_key();
+    let mut streamed_chunks = Vec::new();
+    let lyrics = {
+        let mut chunk_callback = |chunk: &str| streamed_chunks.push(chunk.to_string());
+        let chunk_callback: &mut StreamChunkHandler<'_> = &mut chunk_callback;
+        transcribe_audio(&profile, Some(&key), &prepared, None, Some(chunk_callback))
+            .expect("Gemini streaming transcription")
+    };
+    assert_eq!(lyrics.lines[0].text, "gemini streaming lyric");
+    assert_eq!(streamed_chunks.len(), 2);
+    let first_request = requests.recv().expect("first Gemini request");
+    let first_line = String::from_utf8_lossy(&first_request)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    assert!(first_line.contains("streamGenerateContent?alt=sse"));
+    let cancellation = std::sync::atomic::AtomicBool::new(false);
+    let mut chunk_count = 0usize;
+    let result = {
+        let mut chunk_callback = |_: &str| {
+            chunk_count += 1;
+            if chunk_count >= 2 {
+                cancellation.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let chunk_callback: &mut StreamChunkHandler<'_> = &mut chunk_callback;
+        transcribe_audio(
+            &profile,
+            Some(&key),
+            &prepared,
+            Some(&cancellation),
+            Some(chunk_callback),
+        )
+    };
+    assert!(
+        format!("{:#}", result.expect_err("Gemini stream must cancel"))
+            .contains("operation cancelled")
+    );
+    server.join().expect("Gemini streaming server");
+}
+
+#[test]
+fn batch_runner_emits_live_stream_chunks_and_isolates_single_song_stop() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let mut endless_audio = prepared_test_tone().bytes.clone();
+    if let Some(last) = endless_audio.last_mut() {
+        *last = last.wrapping_add(1);
+    }
+    let normal_audio = prepared_test_tone().bytes.clone();
+    let endless_marker = base64::engine::general_purpose::STANDARD.encode(&endless_audio);
+    let normal_marker = base64::engine::general_purpose::STANDARD.encode(&normal_audio);
+    let endless_path = temporary.path().join("endless.wav");
+    let normal_path = temporary.path().join("normal.wav");
+    std::fs::write(&endless_path, &endless_audio).expect("write endless audio");
+    std::fs::write(&normal_path, &normal_audio).expect("write normal audio");
+    let (base_url, _requests, server) = start_streaming_mock_server(2, move |request, stream| {
+        let request_text = String::from_utf8_lossy(request);
+        write_sse_headers(stream);
+        if request_text.contains(&endless_marker) {
+            while write_openai_sse_delta(stream, "[00:01.00]endless\n") {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        } else {
+            assert!(request_text.contains(&normal_marker));
+            write_openai_sse_delta(stream, "[00:01.00]normal lyric");
+            write_sse_payload(stream, "[DONE]");
+        }
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = base_url;
+    profile.selected_model_id = "audio-chat-test".to_string();
+    let endless_item = SongQueueItem::new(
+        endless_path,
+        SongMetadata::unknown_for_path(std::path::Path::new("endless.wav")),
+    );
+    let normal_item = SongQueueItem::new(
+        normal_path,
+        SongMetadata::unknown_for_path(std::path::Path::new("normal.wav")),
+    );
+    let endless_id = endless_item.id;
+    let normal_id = normal_item.id;
+    let runner = BatchRunnerHandle::new();
+    let (sender, receiver) = async_channel::unbounded();
+    assert!(runner.start_generation(
+        vec![endless_item, normal_item],
+        profile,
+        Some(test_key()),
+        2,
+        temporary.path().join("prepared"),
+        sender,
+    ));
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut early_events = Vec::new();
+    while std::time::Instant::now() < wait_deadline {
+        while let Ok(event) = receiver.try_recv() {
+            if matches!(
+                event,
+                lyrics_runtime::batch::BatchEvent::TranscriptionStreamChunk { song_id, .. }
+                    if song_id == endless_id
+            ) {
+                runner.cancel_song(endless_id);
+                early_events.push(event);
+                break;
+            }
+            early_events.push(event);
+        }
+        if early_events.iter().any(|event| {
+            matches!(
+                event,
+                lyrics_runtime::batch::BatchEvent::TranscriptionStreamChunk { song_id, .. }
+                    if *song_id == endless_id
+            )
+        }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut events = early_events;
+    while std::time::Instant::now() < deadline {
+        while let Ok(event) = receiver.try_recv() {
+            let finished = matches!(
+                event,
+                lyrics_runtime::batch::BatchEvent::BatchFinished { .. }
+            );
+            events.push(event);
+            if finished {
+                break;
+            }
+        }
+        if events.iter().any(|event| {
+            matches!(
+                event,
+                lyrics_runtime::batch::BatchEvent::BatchFinished { .. }
+            )
+        }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(events.iter().any(|event| matches!(
+        event,
+        lyrics_runtime::batch::BatchEvent::TranscriptionStreamChunk { song_id, .. }
+            if *song_id == endless_id
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        lyrics_runtime::batch::BatchEvent::JobStatus {
+            song_id,
+            status: SongQueueStatus::Cancelled,
+            ..
+        } if *song_id == endless_id
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        lyrics_runtime::batch::BatchEvent::JobStatus {
+            song_id,
+            status: SongQueueStatus::ReadyForReview,
+            ..
+        } if *song_id == normal_id
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        lyrics_runtime::batch::BatchEvent::BatchFinished {
+            completed_count: 1,
+            cancelled_count: 1,
+            ..
+        }
+    )));
+    server.join().expect("batch streaming server");
+}
+
+#[test]
+fn encrypted_local_vault_roundtrip_hides_plaintext_and_rejects_tampering() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let root = temporary.path().join("storage");
+    let paths = AppPaths {
+        storage_mode: StorageMode::Portable,
+        config_dir: root.clone(),
+        state_dir: root.clone(),
+        data_dir: root.clone(),
+        cache_dir: root.join("cache"),
+        logs_dir: root.join("logs"),
+        temp_audio_dir: root.join("cache").join("prepared-audio"),
+        updates_dir: root.join("cache").join("updates"),
+    };
+    paths.ensure_directories().expect("create test directories");
+    let profile_id = Uuid::new_v4();
+    let secret = "sk-test-secret-e2e9";
+    let saved = secret_store::store_profile_api_key(&paths, profile_id, secret)
+        .expect("store API key in encrypted vault");
+    assert_eq!(
+        saved.backend,
+        secret_store::SecretStorageBackend::EncryptedLocalVault
+    );
+    assert_eq!(saved.masked_fingerprint, "••••e2e9");
+    let vault_path = lyrics_storage::encrypted_vault::vault_file_path(&paths);
+    let vault_bytes = std::fs::read(&vault_path).expect("read encrypted vault");
+    let vault_text = String::from_utf8_lossy(&vault_bytes);
+    assert!(!vault_text.contains(secret));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&vault_path)
+                .expect("vault metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(lyrics_storage::encrypted_vault::vault_key_file_path(&paths))
+                .expect("vault key metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    let loaded = secret_store::load_profile_api_key(&paths, profile_id)
+        .expect("load encrypted vault key")
+        .expect("stored key present");
+    assert_eq!(loaded.0, secret);
+    assert_eq!(
+        loaded.1,
+        secret_store::SecretStorageBackend::EncryptedLocalVault
+    );
+    let replacement_secret = "sk-replacement-secret-e2e9";
+    let replacement = secret_store::store_profile_api_key(&paths, profile_id, replacement_secret)
+        .expect("replace API key in encrypted vault");
+    assert_eq!(replacement.masked_fingerprint, "••••e2e9");
+    let loaded = secret_store::load_profile_api_key(&paths, profile_id)
+        .expect("load replaced vault key")
+        .expect("replaced key present");
+    assert_eq!(loaded.0, replacement_secret);
+    secret_store::store_profile_api_key(&paths, profile_id, secret)
+        .expect("restore original test key");
+    let vault_bytes = std::fs::read(&vault_path).expect("reread encrypted vault");
+    let original_vault_bytes = vault_bytes.clone();
+    let mut vault_json: serde_json::Value =
+        serde_json::from_slice(&vault_bytes).expect("parse vault JSON");
+    let ciphertext = vault_json
+        .pointer_mut(&format!("/entries/{profile_id}/ciphertext_base64"))
+        .and_then(|value| value.as_str())
+        .expect("ciphertext entry")
+        .to_string();
+    let replacement = if ciphertext.starts_with('A') {
+        "B"
+    } else {
+        "A"
+    };
+    let tampered = format!("{replacement}{}", &ciphertext[1..]);
+    *vault_json
+        .pointer_mut(&format!("/entries/{profile_id}/ciphertext_base64"))
+        .expect("mutable ciphertext entry") = serde_json::Value::String(tampered);
+    std::fs::write(
+        &vault_path,
+        serde_json::to_vec(&vault_json).expect("serialize tampered vault"),
+    )
+    .expect("write tampered vault");
+    assert!(secret_store::load_profile_api_key(&paths, profile_id).is_err());
+    std::fs::write(&vault_path, original_vault_bytes).expect("restore original vault");
+    let loaded = secret_store::load_profile_api_key(&paths, profile_id)
+        .expect("reload original vault")
+        .expect("restored key present");
+    assert_eq!(loaded.0, secret);
+    secret_store::delete_profile_api_key(&paths, profile_id).expect("delete vault key");
+    assert!(secret_store::load_profile_api_key(&paths, profile_id)
+        .expect("load after delete")
+        .is_none());
+}
+
+#[test]
+fn export_modes_support_embed_only_lrc_only_and_combined() {
+    use sha2::{Digest, Sha256};
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let fixture_bytes = include_bytes!("fixtures/fixture.mp3").as_slice();
+    let lyrics = parse_lrc("[00:00.10]export mode lyric").expect("lyrics");
+    let hash =
+        |path: &std::path::Path| Sha256::digest(std::fs::read(path).expect("read hashed file"));
+
+    let embed_only_path = temporary.path().join("embed-only.mp3");
+    std::fs::write(&embed_only_path, fixture_bytes).expect("write embed-only fixture");
+    let embed_only = ExportPreferences {
+        embed_into_audio: true,
+        write_lrc_files: false,
+        create_backup_before_in_place_edit: false,
+        ..ExportPreferences::default()
+    };
+    let result = export_song_lyrics(
+        &embed_only_path,
+        &SongMetadata::unknown_for_path(&embed_only_path),
+        &lyrics,
+        &embed_only,
+    )
+    .expect("embed-only export");
+    assert_eq!(result.embedded_audio_path.as_ref(), Some(&embed_only_path));
+    assert!(result.lrc_path.is_none());
+    assert!(
+        lyrics_audio::audio_inspection::inspect_audio(&embed_only_path)
+            .expect("inspect embed-only output")
+            .existing_embedded_lyrics
+            .expect("embedded lyrics")
+            .contains("export mode lyric")
+    );
+
+    let lrc_only_path = temporary.path().join("lrc-only.mp3");
+    std::fs::write(&lrc_only_path, fixture_bytes).expect("write lrc-only fixture");
+    let original_hash = hash(&lrc_only_path);
+    let lrc_only = ExportPreferences {
+        embed_into_audio: false,
+        write_lrc_files: true,
+        output_directory: None,
+        ..ExportPreferences::default()
+    };
+    let result = export_song_lyrics(
+        &lrc_only_path,
+        &SongMetadata::unknown_for_path(&lrc_only_path),
+        &lyrics,
+        &lrc_only,
+    )
+    .expect("lrc-only export");
+    assert!(result.embedded_audio_path.is_none());
+    let lrc_path = result.lrc_path.expect("lrc-only sidecar");
+    assert_eq!(lrc_path, lrc_only_path.with_extension("lrc"));
+    assert_eq!(
+        std::fs::read_to_string(&lrc_path).expect("read lrc"),
+        format_lrc(&lyrics, None)
+    );
+    assert_eq!(hash(&lrc_only_path), original_hash);
+
+    let combined_source = temporary.path().join("combined.mp3");
+    std::fs::write(&combined_source, fixture_bytes).expect("write combined fixture");
+    let output_directory = temporary.path().join("combined-output");
+    let combined = ExportPreferences {
+        embed_into_audio: true,
+        audio_embedding_target: AudioEmbeddingTarget::WriteCopyToDirectory,
+        write_lrc_files: true,
+        output_directory: Some(output_directory),
+        create_backup_before_in_place_edit: false,
+        ..ExportPreferences::default()
+    };
+    let result = export_song_lyrics(
+        &combined_source,
+        &SongMetadata::unknown_for_path(&combined_source),
+        &lyrics,
+        &combined,
+    )
+    .expect("combined export");
+    let embedded_path = result.embedded_audio_path.expect("combined embedded audio");
+    let lrc_path = result.lrc_path.expect("combined sidecar");
+    assert_ne!(embedded_path, combined_source);
+    assert_eq!(lrc_path, embedded_path.with_extension("lrc"));
+    assert!(
+        lyrics_audio::audio_inspection::inspect_audio(&embedded_path)
+            .expect("inspect combined output")
+            .existing_embedded_lyrics
+            .expect("combined embedded lyrics")
+            .contains("export mode lyric")
+    );
+    assert!(ExportPreferences {
+        embed_into_audio: false,
+        write_lrc_files: false,
+        ..ExportPreferences::default()
+    }
+    .validate()
+    .is_err());
+}
+
+#[test]
+fn oversized_openai_chat_audio_downscales_to_8khz_or_errors_cleanly() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = temporary.path().join("very-large-source.wav");
+    let source_size = DEFAULT_INLINE_LIMIT_BYTES + 4096;
+    std::fs::write(&audio_path, pcm_wave_bytes(source_size, 8_000, 2)).expect("write large wav");
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::OpenAiCompatibleChatAudio,
+        temporary.path(),
+    )
+    .expect("oversized chat audio should use the 8 kHz fallback");
+    assert!(!prepared.passed_through_original);
+    assert!(prepared.bytes.len() <= DEFAULT_INLINE_LIMIT_BYTES);
+    assert_eq!(wav_sample_rate(&prepared.bytes), 8_000);
 }
 
 #[test]
@@ -511,14 +1229,18 @@ fn refinement_request_contains_current_lrc_history_and_new_critique() {
     )
     .expect("prepare audio");
     let current = parse_lrc("[00:01.00]old lyric").expect("parse current lrc");
-    let (base_url, requests, server) = start_mock_server(1, move |_| {
-        json_response(json!({
+    let (base_url, requests, server) = start_streaming_mock_server(1, move |_, stream| {
+        write_sse_headers(stream);
+        write_openai_sse_delta(stream, "[00:00.80]corrected ");
+        let payload = json!({
             "choices": [{
-                "message": {
-                    "content": "[00:00.80]corrected lyric"
-                }
+                "delta": { "content": "lyric" }
             }]
-        }))
+        })
+        .to_string();
+        let split = payload.find("\"lyric\"").expect("JSON string split point");
+        write_sse_multiline_payload(stream, &payload[..split], &payload[split..]);
+        write_sse_payload(stream, "[DONE]");
     });
     let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
     profile.base_url = base_url;
@@ -528,17 +1250,29 @@ fn refinement_request_contains_current_lrc_history_and_new_critique() {
         role: lyrics_core::refinement::RefinementRole::User,
         message: "previous correction".to_string(),
     }];
-    let refined = refine_audio_lyrics(
-        &profile,
-        Some(&key),
-        &prepared,
-        &current,
-        "move the line slightly earlier",
-        &history,
-        None,
-    )
-    .expect("refinement");
+    let mut streamed_chunks = Vec::new();
+    let refined = {
+        let mut chunk_callback = |chunk: &str| streamed_chunks.push(chunk.to_string());
+        let chunk_callback: &mut StreamChunkHandler<'_> = &mut chunk_callback;
+        refine_audio_lyrics(
+            &profile,
+            Some(&key),
+            LyricRefinementRequest {
+                prepared_audio: &prepared,
+                current_lyrics: &current,
+                critique: "move the line slightly earlier",
+                refinement_history: &history,
+            },
+            None,
+            Some(chunk_callback),
+        )
+        .expect("streaming refinement")
+    };
     assert_eq!(refined.lines[0].text, "corrected lyric");
+    assert_eq!(
+        streamed_chunks,
+        vec!["[00:00.80]corrected ".to_string(), "lyric".to_string()]
+    );
     let request = requests.recv().expect("recorded request");
     let body = request_body_json(&request);
     let prompt = body
@@ -568,7 +1302,7 @@ fn refinement_request_contains_current_lrc_history_and_new_critique() {
 }
 
 #[test]
-fn oversized_supported_audio_is_transcoded_before_upload() {
+fn oversized_supported_audio_is_transcoded_to_16khz_mono_wav() {
     let temporary = tempfile::tempdir().expect("temporary directory");
     let audio_path = temporary.path().join("large-source.wav");
     let source_bytes = pcm_wave_bytes(DEFAULT_INLINE_LIMIT_BYTES + 4096, 44_100, 2);
@@ -614,6 +1348,23 @@ fn oversized_supported_audio_is_transcoded_before_upload() {
 }
 
 #[test]
+fn gemini_large_supported_audio_passes_through_for_file_upload() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = temporary.path().join("large-source.mp3");
+    let source_bytes = vec![1_u8; DEFAULT_INLINE_LIMIT_BYTES + 1];
+    std::fs::write(&audio_path, &source_bytes).expect("write large source");
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::GoogleGeminiNative,
+        temporary.path(),
+    )
+    .expect("prepare large Gemini audio");
+    assert!(prepared.passed_through_original);
+    assert_eq!(prepared.bytes.len(), source_bytes.len());
+    assert_eq!(prepared.mime_type, "audio/mpeg");
+}
+
+#[test]
 fn gemini_large_file_upload_is_finalized_used_and_deleted() {
     let mut prepared = prepared_test_tone();
     prepared.bytes = vec![0_u8; DEFAULT_INLINE_LIMIT_BYTES + 1];
@@ -648,7 +1399,7 @@ fn gemini_large_file_upload_is_finalized_used_and_deleted() {
         if first_line.starts_with("GET /files/uploaded-audio") {
             return json_response(json!({ "state": "ACTIVE" }));
         }
-        if first_line.starts_with("POST /models/gemini-audio-test:generateContent") {
+        if first_line.starts_with("POST /models/gemini-audio-test:streamGenerateContent") {
             return json_response(json!({
                 "candidates": [{
                     "content": { "parts": [{ "text": "[00:00.50]large file lyric" }] }
@@ -661,7 +1412,7 @@ fn gemini_large_file_upload_is_finalized_used_and_deleted() {
     profile.base_url = base_url;
     profile.selected_model_id = "gemini-audio-test".to_string();
     let key = test_key();
-    let lyrics = transcribe_audio(&profile, Some(&key), &prepared, None)
+    let lyrics = transcribe_audio(&profile, Some(&key), &prepared, None, None)
         .expect("large Gemini transcription");
     assert_eq!(lyrics.lines[0].text, "large file lyric");
 
@@ -918,8 +1669,8 @@ fn embedding_roundtrip_preserves_readable_lyrics_backup_and_sidecar() {
             },
         ],
     };
-    let preferences = EmbeddingPreferences::default();
-    let result = embed_synced_lyrics(
+    let preferences = ExportPreferences::default();
+    let result = export_song_lyrics(
         &audio_path,
         &SongMetadata::unknown_for_path(&audio_path),
         &lyrics,
@@ -960,14 +1711,15 @@ fn multi_format_copy_embedding_preserves_sources_metadata_and_decodable_audio() 
         let source_path = temporary.path().join(format!("fixture.{extension}"));
         std::fs::write(&source_path, bytes).expect("write fixture");
         let original_bytes = std::fs::read(&source_path).expect("read original fixture");
-        let preferences = EmbeddingPreferences {
-            output_mode: lyrics_core::song_queue::EmbeddingOutputMode::WriteCopyToDirectory,
+        let preferences = ExportPreferences {
+            embed_into_audio: true,
+            audio_embedding_target: AudioEmbeddingTarget::WriteCopyToDirectory,
             output_directory: Some(output_directory.clone()),
             output_file_name_pattern: DEFAULT_OUTPUT_FILE_NAME_PATTERN.to_string(),
             create_backup_before_in_place_edit: false,
-            also_write_lrc_sidecar: true,
+            write_lrc_files: true,
         };
-        let result = embed_synced_lyrics(
+        let result = export_song_lyrics(
             &source_path,
             &SongMetadata::unknown_for_path(&source_path),
             &lyrics,
@@ -979,10 +1731,14 @@ fn multi_format_copy_embedding_preserves_sources_metadata_and_decodable_audio() 
             original_bytes,
             "source {extension} changed"
         );
-        assert!(result.embedded_path.exists());
-        assert_ne!(result.embedded_path, source_path);
-        assert_decodable_audio(&result.embedded_path, extension);
-        let inspection = lyrics_audio::audio_inspection::inspect_audio(&result.embedded_path)
+        let embedded_path = result
+            .embedded_audio_path
+            .clone()
+            .unwrap_or_else(|| panic!("missing embedded output for {extension}"));
+        assert!(embedded_path.exists());
+        assert_ne!(embedded_path, source_path);
+        assert_decodable_audio(&embedded_path, extension);
+        let inspection = lyrics_audio::audio_inspection::inspect_audio(&embedded_path)
             .unwrap_or_else(|error| panic!("inspect {extension}: {error:#}"));
         assert_eq!(
             inspection.metadata.title.as_deref(),
@@ -1001,7 +1757,7 @@ fn multi_format_copy_embedding_preserves_sources_metadata_and_decodable_audio() 
             .unwrap_or_else(|| panic!("missing embedded lyrics in {extension}"));
         assert!(embedded.contains("first fixture line"));
         assert!(embedded.contains("[00:00.10]"));
-        let plain_tag = read_plain_lyrics_tag(&result.embedded_path)
+        let plain_tag = read_plain_lyrics_tag(&embedded_path)
             .unwrap_or_else(|| panic!("missing plain lyrics tag in {extension}"));
         assert_eq!(plain_tag.trim_end(), expected_lrc.trim_end());
         let sidecar = std::fs::read_to_string(
@@ -1023,17 +1779,18 @@ fn copy_embedding_uses_persistent_output_file_name_pattern_safely() {
     metadata.artist = Some("Example Artist".to_string());
     metadata.title = Some("Example Title".to_string());
     let lyrics = parse_lrc("[00:01.00]named output").expect("lyrics");
-    let preferences = EmbeddingPreferences {
-        output_mode: lyrics_core::song_queue::EmbeddingOutputMode::WriteCopyToDirectory,
+    let preferences = ExportPreferences {
+        embed_into_audio: true,
+        audio_embedding_target: AudioEmbeddingTarget::WriteCopyToDirectory,
         output_directory: Some(temporary.path().join("named-output")),
         output_file_name_pattern: "{artist} - {title}".to_string(),
         create_backup_before_in_place_edit: false,
-        also_write_lrc_sidecar: false,
+        write_lrc_files: false,
     };
     assert!(output_file_name_pattern_is_valid(
         &preferences.output_file_name_pattern
     ));
-    let legacy_preferences: EmbeddingPreferences =
+    let legacy_preferences: ExportPreferences =
         serde_json::from_str("{}").expect("legacy embedding preferences deserialize");
     assert_eq!(
         legacy_preferences.output_file_name_pattern,
@@ -1045,11 +1802,12 @@ fn copy_embedding_uses_persistent_output_file_name_pattern_safely() {
         render_output_file_name("{artist} - {title}", &metadata, &source_path),
         "Example Artist - Example Title.wav"
     );
-    let result = embed_synced_lyrics(&source_path, &metadata, &lyrics, &preferences)
+    let result = export_song_lyrics(&source_path, &metadata, &lyrics, &preferences)
         .expect("embed with naming pattern");
     assert_eq!(
         result
-            .embedded_path
+            .embedded_audio_path
+            .expect("embedded output path")
             .file_name()
             .and_then(|name| name.to_str()),
         Some("Example Artist - Example Title.wav")
@@ -1073,30 +1831,37 @@ fn copy_embedding_never_overwrites_same_named_outputs_and_checksum_validation_is
     std::fs::write(&first, prepared_test_tone().bytes.clone()).expect("first audio");
     std::fs::write(&second, prepared_test_tone().bytes.clone()).expect("second audio");
     let lyrics = parse_lrc("[00:01.00]collision safe").expect("lyrics");
-    let preferences = EmbeddingPreferences {
-        output_mode: lyrics_core::song_queue::EmbeddingOutputMode::WriteCopyToDirectory,
+    let preferences = ExportPreferences {
+        embed_into_audio: true,
+        audio_embedding_target: AudioEmbeddingTarget::WriteCopyToDirectory,
         output_directory: Some(output_dir),
         output_file_name_pattern: DEFAULT_OUTPUT_FILE_NAME_PATTERN.to_string(),
         create_backup_before_in_place_edit: false,
-        also_write_lrc_sidecar: false,
+        write_lrc_files: false,
     };
-    let first_result = embed_synced_lyrics(
+    let first_result = export_song_lyrics(
         &first,
         &SongMetadata::unknown_for_path(&first),
         &lyrics,
         &preferences,
     )
     .expect("first embed");
-    let second_result = embed_synced_lyrics(
+    let second_result = export_song_lyrics(
         &second,
         &SongMetadata::unknown_for_path(&second),
         &lyrics,
         &preferences,
     )
     .expect("second embed");
-    assert_ne!(first_result.embedded_path, second_result.embedded_path);
-    assert!(first_result.embedded_path.exists());
-    assert!(second_result.embedded_path.exists());
+    let first_embedded_path = first_result
+        .embedded_audio_path
+        .expect("first embedded output path");
+    let second_embedded_path = second_result
+        .embedded_audio_path
+        .expect("second embedded output path");
+    assert_ne!(first_embedded_path, second_embedded_path);
+    assert!(first_embedded_path.exists());
+    assert!(second_embedded_path.exists());
 
     verify_download_integrity(10, 10, "abcdef", "ABCDEF").expect("valid checksum");
     assert!(verify_download_integrity(9, 10, "abcdef", "abcdef").is_err());
@@ -1490,6 +2255,73 @@ fn updater_rejects_unsafe_manifest_asset_file_names() {
 }
 
 #[test]
+fn settings_v2_migration_preserves_export_preferences_and_api_key_mode() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let root = temporary.path().join("storage");
+    let paths = AppPaths {
+        storage_mode: StorageMode::Portable,
+        config_dir: root.clone(),
+        state_dir: root.clone(),
+        data_dir: root.clone(),
+        cache_dir: root.join("cache"),
+        logs_dir: root.join("logs"),
+        temp_audio_dir: root.join("cache").join("prepared-audio"),
+        updates_dir: root.join("cache").join("updates"),
+    };
+    paths
+        .ensure_directories()
+        .expect("create settings directories");
+    let output_directory = temporary.path().join("legacy-output");
+    let legacy = json!({
+        "schema_version": 2,
+        "api_profiles": [{
+            "id": Uuid::new_v4(),
+            "display_name": "OpenRouter",
+            "preset": "OpenRouter",
+            "protocol": "OpenAiCompatibleChatAudio",
+            "base_url": "https://openrouter.ai/api/v1",
+            "selected_model_id": "audio-model",
+            "request_timeout_seconds": 240,
+            "store_key_in_keychain": false
+        }],
+        "embedding": {
+            "output_mode": "WriteCopyToDirectory",
+            "output_directory": output_directory,
+            "output_file_name_pattern": "{artist} - {title}",
+            "create_backup_before_in_place_edit": false,
+            "also_write_lrc_sidecar": false
+        },
+        "playback_volume": 0.8,
+        "max_concurrent_jobs": 3
+    });
+    std::fs::write(
+        paths.settings_file(),
+        serde_json::to_vec_pretty(&legacy).expect("serialize legacy settings"),
+    )
+    .expect("write legacy settings");
+    let loaded = load_settings(&paths);
+    assert!(loaded.warning.is_none());
+    let settings = loaded.settings;
+    assert_eq!(settings.schema_version, 3);
+    let preferences = settings.export_preferences;
+    assert!(preferences.embed_into_audio);
+    assert_eq!(
+        preferences.audio_embedding_target,
+        AudioEmbeddingTarget::WriteCopyToDirectory
+    );
+    assert_eq!(preferences.output_directory, Some(output_directory));
+    assert_eq!(preferences.output_file_name_pattern, "{artist} - {title}");
+    assert!(!preferences.create_backup_before_in_place_edit);
+    assert!(!preferences.write_lrc_files);
+    assert_eq!(settings.playback_volume, 0.8);
+    assert_eq!(settings.max_concurrent_jobs, 3);
+    assert_eq!(
+        settings.api_profiles[0].api_key_persistence,
+        lyrics_core::api_provider::ApiKeyPersistenceMode::SessionOnly
+    );
+}
+
+#[test]
 fn timestamp_rounding_and_settings_recovery_are_safe() {
     assert_eq!(format_lrc_timestamp(59_996), "[01:00.00]");
     let lyrics = parse_lrc("[00:59.996]edge").expect("parse millisecond timestamp");
@@ -1649,6 +2481,11 @@ fn pcm_wave_bytes(data_size: usize, sample_rate: u32, channels: u16) -> Vec<u8> 
     bytes
 }
 
+fn wav_sample_rate(bytes: &[u8]) -> u32 {
+    assert!(bytes.starts_with(b"RIFF"));
+    u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]])
+}
+
 fn wav_data_bytes(bytes: &[u8]) -> &[u8] {
     assert!(bytes.starts_with(b"RIFF"));
     assert_eq!(&bytes[8..12], b"WAVE");
@@ -1767,6 +2604,81 @@ fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
         }
     }
     bytes
+}
+
+fn start_streaming_mock_server(
+    request_count: usize,
+    responder: impl Fn(&[u8], &mut TcpStream) + Send + Sync + 'static,
+) -> (String, Receiver<Vec<u8>>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind streaming mock server");
+    let address = listener
+        .local_addr()
+        .expect("streaming mock server address");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let responder = std::sync::Arc::new(responder);
+        for _ in 0..request_count {
+            let (mut stream, _) = listener.accept().expect("accept streaming mock request");
+            let sender = sender.clone();
+            let responder = responder.clone();
+            std::thread::spawn(move || {
+                let request = read_http_request(&mut stream);
+                let _ = sender.send(request.clone());
+                responder(&request, &mut stream);
+            });
+        }
+    });
+    (format!("http://{address}"), receiver, server)
+}
+
+fn write_sse_headers(stream: &mut TcpStream) {
+    stream
+        .write_all(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n",
+        )
+        .expect("write SSE headers");
+    stream.flush().expect("flush SSE headers");
+}
+
+fn write_sse_payload(stream: &mut TcpStream, payload: &str) -> bool {
+    stream
+        .write_all(format!("data: {payload}\n\n").as_bytes())
+        .and_then(|_| stream.flush())
+        .is_ok()
+}
+
+fn write_sse_comment(stream: &mut TcpStream, comment: &str) -> bool {
+    stream
+        .write_all(format!(": {comment}\n\n").as_bytes())
+        .and_then(|_| stream.flush())
+        .is_ok()
+}
+
+fn write_sse_multiline_payload(stream: &mut TcpStream, first: &str, second: &str) -> bool {
+    stream
+        .write_all(format!("data: {first}\ndata: {second}\n\n").as_bytes())
+        .and_then(|_| stream.flush())
+        .is_ok()
+}
+
+fn write_openai_sse_delta(stream: &mut TcpStream, text: &str) -> bool {
+    let payload = json!({
+        "choices": [{
+            "delta": { "content": text }
+        }]
+    })
+    .to_string();
+    write_sse_payload(stream, &payload)
+}
+
+fn write_gemini_sse_delta(stream: &mut TcpStream, text: &str) -> bool {
+    let payload = json!({
+        "candidates": [{
+            "content": { "parts": [{ "text": text }] }
+        }]
+    })
+    .to_string();
+    write_sse_payload(stream, &payload)
 }
 
 fn request_body_json(request: &[u8]) -> serde_json::Value {
