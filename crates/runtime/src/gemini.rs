@@ -3,7 +3,7 @@ use crate::audio_api::{LyricRefinementRequest, StreamChunkHandler};
 use crate::http::{
     blocking_client, endpoint_url, ensure_operation_not_cancelled, execute_async_with_retries,
     execute_with_retries, expect_async_success, expect_success, normalize_base_url,
-    run_streaming_future, streaming_client,
+    run_streaming_future, streaming_client, validate_endpoint_security,
 };
 use crate::prompts::{refinement_prompt, transcription_prompt};
 use crate::sse_stream::consume_streaming_json_response;
@@ -223,6 +223,9 @@ impl GeminiRemoteFile {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned)
             .context("Gemini file upload response omitted the resumable upload URL")?;
+        let upload_url = url::Url::parse(&upload_url)
+            .context("Gemini file upload response returned an invalid resumable upload URL")?;
+        validate_endpoint_security(&upload_url, true)?;
         ensure_operation_not_cancelled(cancellation)?;
         let upload_response = client
             .post(upload_url)
@@ -307,6 +310,7 @@ fn gemini_upload_endpoint(base_url: &str) -> Result<url::Url> {
         format!("{path}/upload/v1beta/files")
     };
     url.set_path(&path);
+    validate_endpoint_security(&url, true)?;
     Ok(url)
 }
 
