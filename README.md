@@ -1,6 +1,6 @@
 # Lyrics Generator
 
-Cross-platform GPUI desktop application that transcribes vocals from existing audio files into timestamped synced lyrics, lets you review and refine them with follow-up model requests, plays the song beside the lyrics, and embeds the finished lyrics directly into audio metadata.
+Cross-platform GPUI desktop application that transcribes vocals from existing audio files into timestamped synced lyrics, plays the song beside the lyrics, supports live AI refinement, and exports embedded lyrics and `.lrc` sidecars.
 
 ## Use
 
@@ -8,18 +8,25 @@ Cross-platform GPUI desktop application that transcribes vocals from existing au
 cargo run -p lyrics-generator
 ```
 
-On first launch, configure an audio-capable API provider and test the connection. Supported protocol shapes are OpenAI-compatible multimodal chat audio, Google Gemini, and OpenAI-compatible audio transcription endpoints such as Whisper-compatible servers. Add one file, many files, or a folder to the batch workspace, then generate, edit, refine, play back, and embed lyrics.
+On first launch the app opens **Models & API**. Configure an audio-capable provider, save its API key, fetch or enter an audio model, and test the connection. Supported protocol shapes are OpenAI-compatible multimodal chat audio, Google Gemini, and OpenAI-compatible audio transcription endpoints such as Whisper-compatible servers.
 
-Embedding can update files in place with atomic writes and optional backups, or write copies to a chosen output directory. `.lrc` sidecars can also be written. API keys are stored in the operating-system keychain; audio is sent only to the configured provider endpoint. HTTPS is required except for loopback/local development servers. Placing a `portable` marker file next to the executable keeps application data under `<exe-dir>/data/`; otherwise platform data directories are used.
+The Workspace has four steps:
+
+1. **Import** audio files or folders by drag-and-drop or file picker.
+2. **Generate** lyrics while watching model output stream live; stop one song or the whole batch at any time and optionally salvage valid partial lyrics.
+3. **Adjust** lyrics beside synchronized audio playback, edit lines and timestamps, and use streaming follow-up refinement when the model supports it.
+4. **Export** embedded lyrics, `.lrc` files, or both. Embedding can update files in place with atomic writes and optional `.bak` backups, or write copies to a chosen output directory using a configurable filename pattern.
+
+API keys are stored in the operating-system keychain when available, with automatic fallback to an XChaCha20-Poly1305 encrypted local vault. Session-only keys never touch disk. Keys are never written to settings or logs. Audio is sent only to the configured provider endpoint; API keys are never sent over insecure HTTP, and loopback endpoints are supported for local development servers. Placing a `portable` marker file next to the executable keeps application data under `<exe-dir>/data/`; otherwise platform data directories are used.
 
 The app checks GitHub Releases for updates. Portable builds apply verified replacements on restart; installer builds open the appropriate downloaded installer.
 
 ## Architecture
 
 - `crates/core`: pure synced-lyrics, queue, provider, metadata, refinement, and update domain types
-- `crates/audio`: audio inspection, upload preparation/transcoding, playback, atomic lyric embedding
-- `crates/storage`: application paths, settings, keychain secrets, localization, rotating diagnostic logs
-- `crates/runtime`: provider HTTP protocols, model discovery/testing, batch workers, updater
+- `crates/audio`: audio inspection, upload preparation/transcoding, playback, atomic lyric export
+- `crates/storage`: application paths, settings, encrypted/keychain secrets, localization, rotating diagnostic logs
+- `crates/runtime`: provider HTTP streaming protocols, model discovery/testing, batch workers, updater
 - `crates/app`: GPUI desktop interface and platform application resources
 
 ## Verify
