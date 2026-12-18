@@ -1,0 +1,53 @@
+name: Packaging dry run
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/app/**
+      - .github/workflows/packaging.yml
+      - .github/workflows/release.yml
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/app/**
+      - .github/workflows/packaging.yml
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+jobs:
+  linux-packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libfontconfig1-dev libfreetype6-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan1 librsvg2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked --version 0.11.8
+      - name: Build release binary
+        run: cargo build --release --locked -p lyrics-generator
+      - name: Package AppImage and Debian bundle
+        run: |
+          mkdir -p "$HOME/.cache/.cargo-packager/AppImage"
+          apprun="$HOME/.cache/.cargo-packager/AppImage/AppRun-x86_64"
+          if [ ! -f "$apprun" ]; then
+            curl -sL -o "$apprun" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          fi
+          echo "f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f  $apprun" | sha256sum -c -
+          chmod 755 "$apprun"
+          cargo packager --release --formats appimage,deb --manifest-path crates/app/Cargo.toml --out-dir "$GITHUB_WORKSPACE/target/packaging-dry-run"
+          test -n "$(find target/packaging-dry-run -name '*.AppImage' | head -n 1)"
+          deb=$(find target/packaging-dry-run -name '*.deb' | head -n 1)
+          test -n "$deb"
+          dpkg-deb --info "$deb" | grep -q "Maintainer: Lyrics Generator contributors"
+          dpkg-deb --info "$deb" | grep -q "Depends: .*libasound2"
+          rm -rf target/deb-inspect
+          dpkg-deb -R "$deb" target/deb-inspect
+          grep -q "StartupWMClass=dev.lyrics-generator.app" target/deb-inspect/usr/share/applications/lyrics-generator.desktop
