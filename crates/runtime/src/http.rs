@@ -2,6 +2,7 @@ use anyhow::{bail, Context, Result};
 use reqwest::blocking::Response;
 use reqwest::{StatusCode, Url};
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -32,18 +33,59 @@ pub fn blocking_client(timeout_seconds: u64) -> Result<reqwest::blocking::Client
     static CLIENTS: OnceLock<Mutex<HashMap<u64, reqwest::blocking::Client>>> = OnceLock::new();
     let timeout_seconds = timeout_seconds.max(5);
     let clients = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    cached_client(clients, timeout_seconds, || {
+        reqwest::blocking::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(Duration::from_secs(timeout_seconds))
+            .user_agent(concat!("lyrics-generator/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .context("failed to create HTTP client")
+    })
+}
+
+pub fn streaming_client(idle_timeout_seconds: u64) -> Result<reqwest::Client> {
+    static CLIENTS: OnceLock<Mutex<HashMap<u64, reqwest::Client>>> = OnceLock::new();
+    let idle_timeout_seconds = idle_timeout_seconds.max(15);
+    let clients = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut clients = clients
+        .lock()
+        .map_err(|_| anyhow::anyhow!("streaming HTTP client cache lock was poisoned"))?;
+    if let Some(client) = clients.get(&idle_timeout_seconds) {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(Duration::from_secs(idle_timeout_seconds))
+        .user_agent(concat!("lyrics-generator/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("failed to create streaming HTTP client")?;
+    clients.insert(idle_timeout_seconds, client.clone());
+    Ok(client)
+}
+
+pub fn run_streaming_future<F>(future: F) -> Result<F::Output>
+where
+    F: Future,
+{
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to create streaming runtime")?;
+    Ok(runtime.block_on(future))
+}
+
+fn cached_client(
+    clients: &Mutex<HashMap<u64, reqwest::blocking::Client>>,
+    timeout_seconds: u64,
+    build: impl FnOnce() -> Result<reqwest::blocking::Client>,
+) -> Result<reqwest::blocking::Client> {
     let mut clients = clients
         .lock()
         .map_err(|_| anyhow::anyhow!("HTTP client cache lock was poisoned"))?;
     if let Some(client) = clients.get(&timeout_seconds) {
         return Ok(client.clone());
     }
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(Duration::from_secs(timeout_seconds))
-        .user_agent(concat!("lyrics-generator/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .context("failed to create HTTP client")?;
+    let client = build()?;
     clients.insert(timeout_seconds, client.clone());
     Ok(client)
 }
@@ -95,12 +137,16 @@ pub fn is_loopback_url(url: &Url) -> bool {
     }
 }
 
-pub fn execute_with_retries<F>(mut build_request: F) -> Result<Response>
+pub fn execute_with_retries<F>(
+    cancellation: Option<&AtomicBool>,
+    mut build_request: F,
+) -> Result<Response>
 where
     F: FnMut() -> reqwest::blocking::RequestBuilder,
 {
     let max_attempts = 3;
     for attempt in 1..=max_attempts {
+        ensure_operation_not_cancelled(cancellation)?;
         match build_request().send() {
             Ok(response)
                 if response.status() == StatusCode::TOO_MANY_REQUESTS
@@ -113,12 +159,91 @@ where
                     response.headers().get(reqwest::header::RETRY_AFTER),
                     attempt,
                 );
-                sleep(delay);
+                sleep_with_cancellation(delay, cancellation)?;
+            }
+            Err(error) if attempt < max_attempts && (error.is_connect() || error.is_timeout()) => {
+                sleep_with_cancellation(retry_delay(None, attempt), cancellation)?;
             }
             result => return result.context("HTTP request failed"),
         }
     }
     unreachable!()
+}
+
+fn sleep_with_cancellation(duration: Duration, cancellation: Option<&AtomicBool>) -> Result<()> {
+    let mut remaining = duration;
+    while !remaining.is_zero() {
+        ensure_operation_not_cancelled(cancellation)?;
+        let step = remaining.min(Duration::from_millis(100));
+        sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+    ensure_operation_not_cancelled(cancellation)
+}
+
+pub async fn execute_async_with_retries<F>(
+    cancellation: Option<&AtomicBool>,
+    mut build_request: F,
+) -> Result<reqwest::Response>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    let max_attempts = 3;
+    for attempt in 1..=max_attempts {
+        ensure_operation_not_cancelled(cancellation)?;
+        match build_request().send().await {
+            Ok(response)
+                if response.status() == StatusCode::TOO_MANY_REQUESTS
+                    || response.status().is_server_error() =>
+            {
+                if attempt == max_attempts {
+                    return Ok(response);
+                }
+                let delay = retry_delay(
+                    response.headers().get(reqwest::header::RETRY_AFTER),
+                    attempt,
+                );
+                async_sleep_with_cancellation(delay, cancellation).await?;
+            }
+            Err(error) if attempt < max_attempts && (error.is_connect() || error.is_timeout()) => {
+                async_sleep_with_cancellation(retry_delay(None, attempt), cancellation).await?;
+            }
+            result => return result.context("HTTP request failed"),
+        }
+    }
+    unreachable!()
+}
+
+async fn async_sleep_with_cancellation(
+    duration: Duration,
+    cancellation: Option<&AtomicBool>,
+) -> Result<()> {
+    let mut remaining = duration;
+    while !remaining.is_zero() {
+        ensure_operation_not_cancelled(cancellation)?;
+        let step = remaining.min(Duration::from_millis(100));
+        tokio::time::sleep(step).await;
+        remaining = remaining.saturating_sub(step);
+    }
+    ensure_operation_not_cancelled(cancellation)
+}
+
+pub async fn async_response_error(response: reqwest::Response, action: &str) -> anyhow::Error {
+    let status = response.status();
+    let body = response.text().await.unwrap_or_else(|_| String::new());
+    let sanitized_body = body.chars().take(600).collect::<String>();
+    anyhow::anyhow!("{action} failed with HTTP {status}: {sanitized_body}")
+}
+
+pub async fn expect_async_success(
+    response: reqwest::Response,
+    action: &str,
+) -> Result<reqwest::Response> {
+    if response.status().is_success() {
+        Ok(response)
+    } else {
+        Err(async_response_error(response, action).await)
+    }
 }
 
 pub fn response_error(response: Response, action: &str) -> anyhow::Error {

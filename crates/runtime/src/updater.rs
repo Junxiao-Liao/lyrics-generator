@@ -97,7 +97,7 @@ fn check_for_updates_from_release_api(
     let current = Version::parse(current_version.trim_start_matches('v'))
         .with_context(|| format!("invalid current version {current_version}"))?;
     let client = blocking_client(30)?;
-    let response = execute_with_retries(|| {
+    let response = execute_with_retries(None, || {
         client
             .get(releases_url)
             .header("Accept", "application/vnd.github+json")
@@ -222,7 +222,7 @@ fn download_and_verify_update_with_policy(
     std::fs::create_dir_all(&version_updates_dir)
         .with_context(|| format!("failed to create {}", version_updates_dir.display()))?;
     let client = blocking_client(asset.size_bytes.div_ceil(1024 * 1024).max(30) * 10)?;
-    let mut response = execute_with_retries(|| client.get(&asset.download_url))?;
+    let mut response = execute_with_retries(None, || client.get(&asset.download_url))?;
     response = expect_success(response, "update download")?;
     let final_path = version_updates_dir.join(&asset.file_name);
     let partial_path = version_updates_dir.join(format!("{}.part", asset.file_name));
@@ -371,7 +371,7 @@ fn download_manifest(
     url_policy: UpdateUrlPolicy,
 ) -> Result<UpdateManifest> {
     validate_download_url(manifest_url, url_policy)?;
-    let response = execute_with_retries(|| client.get(manifest_url))?;
+    let response = execute_with_retries(None, || client.get(manifest_url))?;
     let manifest = expect_success(response, "update manifest download")?
         .json::<UpdateManifest>()
         .context("failed to parse update manifest")?;
@@ -386,7 +386,7 @@ fn download_text_file(
     action: &str,
 ) -> Result<String> {
     validate_download_url(url, url_policy)?;
-    let response = execute_with_retries(|| client.get(url))?;
+    let response = execute_with_retries(None, || client.get(url))?;
     expect_success(response, action)?
         .text()
         .with_context(|| format!("failed to read {action} response"))

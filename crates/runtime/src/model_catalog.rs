@@ -32,7 +32,7 @@ fn discover_gemini_models(
     if let Some(api_key) = api_key {
         request = request.header("x-goog-api-key", &api_key.secret);
     }
-    let response = execute_with_retries(|| request.try_clone().expect("retryable request"))?;
+    let response = execute_with_retries(None, || request.try_clone().expect("retryable request"))?;
     let body = expect_success(response, "Gemini model discovery")?
         .json::<Value>()
         .context("failed to parse Gemini model discovery response")?;
@@ -95,7 +95,7 @@ fn discover_openai_compatible_models(
     if let Some(api_key) = api_key {
         request = request.bearer_auth(&api_key.secret);
     }
-    let response = execute_with_retries(|| request.try_clone().expect("retryable request"))?;
+    let response = execute_with_retries(None, || request.try_clone().expect("retryable request"))?;
     let body = expect_success(response, "audio model discovery")?
         .json::<OpenAiModelList>()
         .context("failed to parse model discovery response")?;

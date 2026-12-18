@@ -1,9 +1,11 @@
 use lyrics_core::api_provider::{ApiProviderPreset, ApiProviderProfile};
-use lyrics_storage::secret_store;
+use lyrics_storage::app_paths::AppPaths;
+use lyrics_storage::secret_store::{self, SecretStorageBackend};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiKeySource {
-    Keychain,
+    OsKeychain,
+    EncryptedLocalVault,
     SessionMemory,
     EnvironmentVariable(String),
 }
@@ -25,14 +27,18 @@ impl std::fmt::Debug for ResolvedApiKey {
 }
 
 pub fn resolve_api_key(
+    paths: &AppPaths,
     profile: &ApiProviderProfile,
     session_memory_key: Option<&str>,
 ) -> Option<ResolvedApiKey> {
-    if profile.store_key_in_keychain {
-        if let Ok(Some(secret)) = secret_store::load_profile_api_key(profile.id) {
+    if profile.persists_api_keys() {
+        if let Ok(Some((secret, backend))) = secret_store::load_profile_api_key(paths, profile.id) {
             return Some(ResolvedApiKey {
                 secret,
-                source: ApiKeySource::Keychain,
+                source: match backend {
+                    SecretStorageBackend::OsKeychain => ApiKeySource::OsKeychain,
+                    SecretStorageBackend::EncryptedLocalVault => ApiKeySource::EncryptedLocalVault,
+                },
             });
         }
     }

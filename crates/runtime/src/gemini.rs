@@ -1,25 +1,28 @@
 use crate::api_keys::ResolvedApiKey;
+use crate::audio_api::{LyricRefinementRequest, StreamChunkHandler};
 use crate::http::{
-    blocking_client, endpoint_url, ensure_operation_not_cancelled, execute_with_retries,
-    expect_success, normalize_base_url,
+    blocking_client, endpoint_url, ensure_operation_not_cancelled, execute_async_with_retries,
+    execute_with_retries, expect_async_success, expect_success, normalize_base_url,
+    run_streaming_future, streaming_client,
 };
 use crate::prompts::{refinement_prompt, transcription_prompt};
+use crate::sse_stream::consume_streaming_json_response;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use lyrics_audio::audio_preparation::{PreparedAudio, DEFAULT_INLINE_LIMIT_BYTES};
 use lyrics_core::api_provider::ApiProviderProfile;
-use lyrics_core::refinement::LyricRefinementTurn;
 use lyrics_core::synced_lyrics::{extract_lrc_payload, parse_lrc, SyncedLyrics};
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
 use std::thread::sleep;
 use std::time::Duration;
 
-pub fn transcribe_with_gemini(
+pub fn transcribe_with_gemini<'stream>(
     profile: &ApiProviderProfile,
     api_key: Option<&ResolvedApiKey>,
     prepared_audio: &PreparedAudio,
     cancellation: Option<&AtomicBool>,
+    on_chunk: Option<&'stream mut StreamChunkHandler<'stream>>,
 ) -> Result<SyncedLyrics> {
     let response_text = send_gemini_request(
         profile,
@@ -27,43 +30,49 @@ pub fn transcribe_with_gemini(
         prepared_audio,
         &transcription_prompt(prepared_audio.duration_milliseconds),
         cancellation,
+        on_chunk,
     )?;
     parse_lrc_response(&response_text)
 }
 
-pub fn refine_with_gemini(
+pub fn refine_with_gemini<'stream>(
     profile: &ApiProviderProfile,
     api_key: Option<&ResolvedApiKey>,
-    prepared_audio: &PreparedAudio,
-    current_lyrics: &SyncedLyrics,
-    critique: &str,
-    refinement_history: &[LyricRefinementTurn],
+    request: LyricRefinementRequest<'_>,
     cancellation: Option<&AtomicBool>,
+    on_chunk: Option<&'stream mut StreamChunkHandler<'stream>>,
 ) -> Result<SyncedLyrics> {
     let prompt = refinement_prompt(
-        current_lyrics,
-        critique,
-        refinement_history,
-        prepared_audio.duration_milliseconds,
+        request.current_lyrics,
+        request.critique,
+        request.refinement_history,
+        request.prepared_audio.duration_milliseconds,
     );
-    let response_text =
-        send_gemini_request(profile, api_key, prepared_audio, &prompt, cancellation)?;
+    let response_text = send_gemini_request(
+        profile,
+        api_key,
+        request.prepared_audio,
+        &prompt,
+        cancellation,
+        on_chunk,
+    )?;
     parse_lrc_response(&response_text)
 }
 
-fn send_gemini_request(
+fn send_gemini_request<'stream>(
     profile: &ApiProviderProfile,
     api_key: Option<&ResolvedApiKey>,
     prepared_audio: &PreparedAudio,
     prompt: &str,
     cancellation: Option<&AtomicBool>,
+    on_chunk: Option<&'stream mut StreamChunkHandler<'stream>>,
 ) -> Result<String> {
     ensure_operation_not_cancelled(cancellation)?;
-    let client = blocking_client(profile.request_timeout_seconds)?;
+    let upload_client = blocking_client(profile.request_timeout_seconds)?;
     let api_key = api_key.context("Gemini requests require an API key")?;
     let uploaded_file = if prepared_audio.bytes.len() > DEFAULT_INLINE_LIMIT_BYTES {
         Some(GeminiRemoteFile::upload(
-            &client,
+            &upload_client,
             profile,
             api_key,
             prepared_audio,
@@ -88,10 +97,11 @@ fn send_gemini_request(
         })
     };
     ensure_operation_not_cancelled(cancellation)?;
-    let endpoint = endpoint_url(
+    let mut endpoint = endpoint_url(
         &profile.base_url,
-        &format!("models/{}:generateContent", profile.selected_model_id),
+        &format!("models/{}:streamGenerateContent", profile.selected_model_id),
     )?;
+    endpoint.query_pairs_mut().append_pair("alt", "sse");
     let body = json!({
         "contents": [
             {
@@ -106,38 +116,64 @@ fn send_gemini_request(
             "temperature": 0.1
         }
     });
-    let response = execute_with_retries(|| {
-        client
-            .post(endpoint.clone())
-            .header("x-goog-api-key", &api_key.secret)
-            .json(&body)
-    })?;
-    ensure_operation_not_cancelled(cancellation)?;
-    let response_body = expect_success(response, "Gemini generateContent")?
-        .json::<Value>()
-        .context("failed to parse Gemini generateContent response")?;
-    extract_gemini_text(&response_body)
+    let client = streaming_client(profile.request_timeout_seconds)?;
+    let api_key_secret = api_key.secret.clone();
+    run_streaming_future(async move {
+        let response = execute_async_with_retries(cancellation, || {
+            client
+                .post(endpoint.clone())
+                .header("x-goog-api-key", &api_key_secret)
+                .header(
+                    reqwest::header::ACCEPT,
+                    "text/event-stream, application/json",
+                )
+                .json(&body)
+        })
+        .await?;
+        ensure_operation_not_cancelled(cancellation)?;
+        let response = expect_async_success(response, "Gemini streamGenerateContent").await?;
+        consume_streaming_json_response(
+            response,
+            cancellation,
+            extract_gemini_stream_delta,
+            extract_gemini_text,
+            on_chunk,
+        )
+        .await
+    })?
+}
+
+fn extract_gemini_stream_delta(response: &Value) -> Result<Option<String>> {
+    Ok(extract_gemini_object_text(response))
 }
 
 fn extract_gemini_text(response: &Value) -> Result<String> {
+    if let Some(events) = response.as_array() {
+        let text = events
+            .iter()
+            .filter_map(extract_gemini_object_text)
+            .collect::<String>();
+        if text.trim().is_empty() {
+            bail!("Gemini response did not contain text");
+        }
+        return Ok(text);
+    }
+    extract_gemini_object_text(response).context("Gemini response did not contain content parts")
+}
+
+fn extract_gemini_object_text(response: &Value) -> Option<String> {
     let parts = response
         .get("candidates")
         .and_then(Value::as_array)
         .and_then(|candidates| candidates.first())
         .and_then(|candidate| candidate.get("content"))
         .and_then(|content| content.get("parts"))
-        .and_then(Value::as_array)
-        .context("Gemini response did not contain content parts")?;
+        .and_then(Value::as_array)?;
     let text = parts
         .iter()
         .filter_map(|part| part.get("text").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if text.trim().is_empty() {
-        bail!("Gemini response did not contain text")
-    } else {
-        Ok(text)
-    }
+        .collect::<String>();
+    (!text.is_empty()).then_some(text)
 }
 
 struct GeminiRemoteFile {
@@ -164,7 +200,7 @@ impl GeminiRemoteFile {
                 "display_name": prepared_audio.file_name
             }
         });
-        let start_response = execute_with_retries(|| {
+        let start_response = execute_with_retries(cancellation, || {
             client
                 .post(start_endpoint.clone())
                 .header("x-goog-api-key", &api_key.secret)

@@ -7,5 +7,6 @@ pub mod http;
 pub mod model_catalog;
 pub mod model_testing;
 pub mod prompts;
+pub mod sse_stream;
 pub mod transcription_api;
 pub mod updater;
