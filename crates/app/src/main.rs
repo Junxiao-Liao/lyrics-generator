@@ -5,10 +5,10 @@ mod app_view;
 mod embedded_assets;
 mod models_view;
 mod settings_view;
-mod studio_view;
 mod text_input;
 mod theme;
 mod ui_controls;
+mod workspace;
 
 use app_view::{
     AddSongs, ApplicationTextInputs, CancelBatch, GenerateAllLyrics, LyricsGeneratorApp,

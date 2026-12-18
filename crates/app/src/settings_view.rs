@@ -1,11 +1,10 @@
 use crate::app_view::{BackgroundEvent, LyricsGeneratorApp, ToastKind};
 use crate::theme::Theme;
 use crate::ui_controls::{
-    body_text, button_with_handler, caption_text, chip_with_handler, label_text, section_title,
-    view_title, ButtonTone,
+    body_text, button_with_handler, caption_text, chip_with_handler, section_title, view_title,
+    ButtonTone,
 };
 use gpui::{div, prelude::*, px, AnyElement, Context};
-use lyrics_core::song_queue::EmbeddingOutputMode;
 use lyrics_runtime::updater::check_for_updates;
 use lyrics_storage::app_paths::open_url;
 use lyrics_storage::app_settings::{FontScalePreference, ThemePreference};
@@ -23,7 +22,6 @@ impl LyricsGeneratorApp {
             .p_6()
             .child(view_title(theme, self.text("settings")))
             .child(self.appearance_settings(theme, cx))
-            .child(self.embedding_settings(theme, cx))
             .child(self.batch_settings(theme, cx))
             .child(self.storage_settings(theme, cx))
             .child(self.update_settings(theme, cx))
@@ -123,139 +121,6 @@ impl LyricsGeneratorApp {
                     .children(font_chips)
                     .into_any_element(),
             ))
-            .into_any_element()
-    }
-
-    fn embedding_settings(&mut self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let mode_chips = [
-            (
-                EmbeddingOutputMode::EmbedInPlace,
-                self.text("embed-in-place"),
-            ),
-            (
-                EmbeddingOutputMode::WriteCopyToDirectory,
-                self.text("write-copies"),
-            ),
-        ]
-        .into_iter()
-        .map(|(mode, label)| {
-            chip_with_handler(
-                theme,
-                label,
-                self.settings.embedding.output_mode == mode,
-                cx.listener(move |this, _, _, cx| {
-                    this.settings.embedding.output_mode = mode;
-                    this.persist_settings(cx);
-                    cx.notify();
-                }),
-            )
-            .into_any_element()
-        })
-        .collect::<Vec<_>>();
-        let embed_in_place_selected = matches!(
-            self.settings.embedding.output_mode,
-            EmbeddingOutputMode::EmbedInPlace
-        );
-        let write_copy_selected = matches!(
-            self.settings.embedding.output_mode,
-            EmbeddingOutputMode::WriteCopyToDirectory
-        );
-        settings_panel(theme, self.text("embedding-options"))
-            .child(setting_row(
-                theme,
-                self.text("embedding-options"),
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(mode_chips)
-                    .into_any_element(),
-            ))
-            .when(embed_in_place_selected, |element| {
-                element.child(setting_row(
-                    theme,
-                    self.text("create-backup"),
-                    chip_with_handler(
-                        theme,
-                        if self.settings.embedding.create_backup_before_in_place_edit {
-                            self.text("yes")
-                        } else {
-                            self.text("no")
-                        },
-                        self.settings.embedding.create_backup_before_in_place_edit,
-                        cx.listener(|this, _, _, cx| {
-                            this.settings.embedding.create_backup_before_in_place_edit =
-                                !this.settings.embedding.create_backup_before_in_place_edit;
-                            this.persist_settings(cx);
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element(),
-                ))
-            })
-            .child(setting_row(
-                theme,
-                self.text("also-write-lrc"),
-                chip_with_handler(
-                    theme,
-                    if self.settings.embedding.also_write_lrc_sidecar {
-                        self.text("yes")
-                    } else {
-                        self.text("no")
-                    },
-                    self.settings.embedding.also_write_lrc_sidecar,
-                    cx.listener(|this, _, _, cx| {
-                        this.settings.embedding.also_write_lrc_sidecar =
-                            !this.settings.embedding.also_write_lrc_sidecar;
-                        this.persist_settings(cx);
-                        cx.notify();
-                    }),
-                )
-                .into_any_element(),
-            ))
-            .when(write_copy_selected, |element| {
-                element
-                    .child(
-                        div()
-                            .flex()
-                            .items_end()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(self.output_directory_input.clone()),
-                            )
-                            .child(button_with_handler(
-                                theme,
-                                self.text("choose-output-folder"),
-                                ButtonTone::Secondary,
-                                true,
-                                cx.listener(|this, _, _, cx| this.choose_output_directory(cx)),
-                            )),
-                    )
-                    .when(self.output_directory_input_invalid, |element| {
-                        element.child(caption_text(theme, self.text("output-directory-invalid")))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(label_text(theme, self.text("output-file-name-pattern")))
-                            .child(self.output_file_name_pattern_input.clone())
-                            .child(caption_text(
-                                theme,
-                                self.text("output-file-name-pattern-hint"),
-                            )),
-                    )
-                    .when(self.output_file_name_pattern_input_invalid, |element| {
-                        element.child(caption_text(
-                            theme,
-                            self.text("output-file-name-pattern-invalid"),
-                        ))
-                    })
-            })
             .into_any_element()
     }
 
@@ -645,25 +510,6 @@ impl LyricsGeneratorApp {
         self.persist_settings(cx);
         self.toast(ToastKind::Info, self.text("skip-version-done"), cx);
         cx.notify();
-    }
-
-    pub(crate) fn choose_output_directory(&mut self, cx: &mut Context<Self>) {
-        let dialog = rfd::AsyncFileDialog::new().pick_folder();
-        cx.spawn(async move |this, cx| {
-            if let Some(folder) = dialog.await {
-                let _ = this.update(cx, |app, cx| {
-                    let path = folder.path().to_path_buf();
-                    app.settings.embedding.output_directory = Some(path.clone());
-                    app.output_directory_input_invalid = false;
-                    app.output_directory_input.update(cx, |input, _cx| {
-                        input.set_content(&path.display().to_string())
-                    });
-                    app.persist_settings(cx);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
     }
 
     pub(crate) fn apply_input_placeholders(&mut self, cx: &mut Context<Self>) {

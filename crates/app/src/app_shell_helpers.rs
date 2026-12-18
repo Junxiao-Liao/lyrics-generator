@@ -1,10 +1,10 @@
 use crate::app_view::{AppTab, LyricsGeneratorApp, ToastKind};
-use crate::studio_view::queue_status_label;
 use crate::theme::{with_alpha, Theme};
 use crate::ui_controls::{
     body_text, button_with_handler, caption_text, chip_with_handler, section_title,
     truncate_middle_for_width, ButtonTone,
 };
+use crate::workspace::queue_status_label;
 use gpui::{div, img, prelude::*, px, AnyElement, Context, MouseButton};
 use lyrics_core::song_queue::SongQueueStatus;
 
@@ -32,7 +32,7 @@ impl LyricsGeneratorApp {
                 })
                 .unwrap_or_else(|| self.text("no-active-model").to_string())
         } else {
-            self.text("setup-required").to_string()
+            self.text("configuration-required").to_string()
         };
         let batch_active = self.batch_runner.is_active();
         let active_song_count = self
@@ -42,8 +42,8 @@ impl LyricsGeneratorApp {
                 matches!(
                     song.status,
                     lyrics_core::song_queue::SongQueueStatus::PreparingAudio
-                        | lyrics_core::song_queue::SongQueueStatus::GeneratingLyrics
-                        | lyrics_core::song_queue::SongQueueStatus::RefiningLyrics
+                        | lyrics_core::song_queue::SongQueueStatus::WaitingForModel
+                        | lyrics_core::song_queue::SongQueueStatus::StreamingLyrics
                 )
             })
             .count();
@@ -55,8 +55,8 @@ impl LyricsGeneratorApp {
                     song.status,
                     lyrics_core::song_queue::SongQueueStatus::Queued
                         | lyrics_core::song_queue::SongQueueStatus::PreparingAudio
-                        | lyrics_core::song_queue::SongQueueStatus::GeneratingLyrics
-                        | lyrics_core::song_queue::SongQueueStatus::RefiningLyrics
+                        | lyrics_core::song_queue::SongQueueStatus::WaitingForModel
+                        | lyrics_core::song_queue::SongQueueStatus::StreamingLyrics
                 )
             })
             .count();
@@ -179,7 +179,7 @@ impl LyricsGeneratorApp {
                                     "{}/{} {}",
                                     active_song_count,
                                     batch_song_count,
-                                    self.text("generating-lyrics")
+                                    self.text("streaming-lyrics")
                                 )
                             } else {
                                 self.text("no-active-batch").to_string()
@@ -224,92 +224,6 @@ impl LyricsGeneratorApp {
             .into_any_element()
     }
 
-    pub(crate) fn onboarding_overlay(
-        &mut self,
-        theme: Theme,
-        max_height: f32,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if !self.onboarding_visible {
-            return None;
-        }
-        Some(
-            div()
-                .absolute()
-                .size_full()
-                .bg(with_alpha(theme.canvas, 0.86))
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.onboarding_visible = false;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .id("onboarding-scroll")
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .w_full()
-                        .max_w(px(720.0))
-                        .max_h(px(max_height))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .rounded(px(12.0))
-                        .border_1()
-                        .border_color(theme.border_default)
-                        .bg(theme.panel)
-                        .p_5()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .child(img("icons/app-icon.png").size(px(48.0)).rounded(px(6.0)))
-                                .child(section_title(theme, self.text("api-setup-title"))),
-                        )
-                        .child(body_text(theme, self.text("api-setup-subtitle")))
-                        .child(self.provider_editor(theme, cx))
-                        .child(self.model_discovery_panel(theme, cx))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(button_with_handler(
-                                    theme,
-                                    self.text("models-api"),
-                                    ButtonTone::Secondary,
-                                    true,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.active_tab = AppTab::ModelsApi;
-                                        this.onboarding_visible = false;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(button_with_handler(
-                                    theme,
-                                    self.text("skip-for-now"),
-                                    ButtonTone::Ghost,
-                                    true,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.onboarding_visible = false;
-                                        cx.notify();
-                                    }),
-                                )),
-                        ),
-                )
-                .into_any_element(),
-        )
-    }
-
     pub(crate) fn activity_popover(
         &mut self,
         theme: Theme,
@@ -327,8 +241,8 @@ impl LyricsGeneratorApp {
                         song.status,
                         SongQueueStatus::Queued
                             | SongQueueStatus::PreparingAudio
-                            | SongQueueStatus::GeneratingLyrics
-                            | SongQueueStatus::RefiningLyrics
+                            | SongQueueStatus::WaitingForModel
+                            | SongQueueStatus::StreamingLyrics
                     )
                 })
                 .map(|song| {
@@ -453,27 +367,6 @@ impl LyricsGeneratorApp {
                 )
                 .into_any_element(),
         )
-    }
-
-    pub(crate) fn file_drop_overlay(&mut self, theme: Theme) -> AnyElement {
-        div()
-            .absolute()
-            .size_full()
-            .bg(with_alpha(theme.canvas, 0.78))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .px_6()
-                    .py_4()
-                    .rounded(px(12.0))
-                    .border_2()
-                    .border_color(theme.accent_primary)
-                    .bg(theme.accent_subtle)
-                    .child(section_title(theme, self.text("fullscreen-drop"))),
-            )
-            .into_any_element()
     }
 
     pub(crate) fn toast_overlay(
