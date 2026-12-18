@@ -1,0 +1,386 @@
+use anyhow::{bail, Context, Result};
+use hound::{SampleFormat, WavSpec, WavWriter};
+use lyrics_core::api_provider::AudioApiProtocol;
+use rubato::audioadapter_buffers::owned::InterleavedOwned;
+use rubato::{Fft, FixedSync, Indexing, Resampler};
+use std::io::{Seek, Write};
+use std::path::{Path, PathBuf};
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+use uuid::Uuid;
+
+pub const DEFAULT_INLINE_LIMIT_BYTES: usize = 12 * 1024 * 1024;
+pub const TRANSCRIPTION_INLINE_LIMIT_BYTES: usize = 24 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct PreparedAudio {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    pub file_extension: String,
+    pub file_name: String,
+    pub openai_input_audio_format: Option<String>,
+    pub duration_milliseconds: Option<u64>,
+    pub passed_through_original: bool,
+    temporary_path: Option<PathBuf>,
+}
+
+impl Drop for PreparedAudio {
+    fn drop(&mut self) {
+        if let Some(path) = self.temporary_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+pub fn prepare_audio_for_upload(
+    source_path: &Path,
+    protocol: AudioApiProtocol,
+    temp_audio_dir: &Path,
+) -> Result<PreparedAudio> {
+    let inline_limit = match protocol {
+        AudioApiProtocol::OpenAiCompatibleTranscription => TRANSCRIPTION_INLINE_LIMIT_BYTES,
+        AudioApiProtocol::OpenAiCompatibleChatAudio | AudioApiProtocol::GoogleGeminiNative => {
+            DEFAULT_INLINE_LIMIT_BYTES
+        }
+    };
+    let source_size = std::fs::metadata(source_path)
+        .with_context(|| format!("failed to inspect audio file {}", source_path.display()))?
+        .len() as usize;
+    let extension = source_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    if source_size <= inline_limit && protocol_supports_extension(protocol, &extension) {
+        let bytes = std::fs::read(source_path)
+            .with_context(|| format!("failed to read audio file {}", source_path.display()))?;
+        return Ok(PreparedAudio {
+            bytes,
+            mime_type: mime_type_for_extension(&extension).to_string(),
+            file_extension: extension.clone(),
+            file_name: source_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("audio.{extension}")),
+            openai_input_audio_format: openai_audio_format(&extension),
+            duration_milliseconds: crate::audio_inspection::inspect_audio(source_path)
+                .ok()
+                .and_then(|inspection| inspection.metadata.duration_milliseconds),
+            passed_through_original: true,
+            temporary_path: None,
+        });
+    }
+    transcode_for_upload(source_path, temp_audio_dir)
+}
+
+fn transcode_for_upload(source_path: &Path, temp_audio_dir: &Path) -> Result<PreparedAudio> {
+    std::fs::create_dir_all(temp_audio_dir).with_context(|| {
+        format!(
+            "failed to create temporary audio directory {}",
+            temp_audio_dir.display()
+        )
+    })?;
+    let file_name = format!("prepared-{}.wav", Uuid::new_v4());
+    let temporary_path = temp_audio_dir.join(file_name);
+    let prepared_bytes = (|| {
+        decode_audio_to_mono_wav(source_path, &temporary_path, 16_000)?;
+        std::fs::read(&temporary_path)
+            .with_context(|| format!("failed to read prepared audio {}", temporary_path.display()))
+    })();
+    let bytes = match prepared_bytes {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary_path);
+            return Err(error);
+        }
+    };
+    Ok(PreparedAudio {
+        bytes,
+        mime_type: "audio/wav".to_string(),
+        file_extension: "wav".to_string(),
+        file_name: source_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(|stem| format!("{stem}.wav"))
+            .unwrap_or_else(|| "prepared.wav".to_string()),
+        openai_input_audio_format: Some("wav".to_string()),
+        duration_milliseconds: crate::audio_inspection::inspect_audio(source_path)
+            .ok()
+            .and_then(|inspection| inspection.metadata.duration_milliseconds),
+        passed_through_original: false,
+        temporary_path: Some(temporary_path),
+    })
+}
+
+fn protocol_supports_extension(protocol: AudioApiProtocol, extension: &str) -> bool {
+    match protocol {
+        AudioApiProtocol::OpenAiCompatibleChatAudio => matches!(extension, "mp3" | "wav"),
+        AudioApiProtocol::GoogleGeminiNative => matches!(
+            extension,
+            "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" | "mp4" | "aac" | "aiff" | "aif"
+        ),
+        AudioApiProtocol::OpenAiCompatibleTranscription => matches!(
+            extension,
+            "mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" | "mp4" | "aac"
+        ),
+    }
+}
+
+fn mime_type_for_extension(extension: &str) -> &'static str {
+    match extension {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        "opus" => "audio/opus",
+        "m4a" | "mp4" => "audio/mp4",
+        "aac" => "audio/aac",
+        "aiff" | "aif" => "audio/aiff",
+        _ => "application/octet-stream",
+    }
+}
+
+fn openai_audio_format(extension: &str) -> Option<String> {
+    match extension {
+        "mp3" => Some("mp3".to_string()),
+        "wav" => Some("wav".to_string()),
+        _ => None,
+    }
+}
+
+struct StreamingMonoResampler {
+    resampler: Fft<f32>,
+    pending_input_frames: Vec<f32>,
+    input_frame_count: usize,
+    written_output_frame_count: usize,
+    startup_frames_still_to_skip: usize,
+    expected_output_frame_count: Option<usize>,
+}
+
+impl StreamingMonoResampler {
+    fn new(source_sample_rate: u32, target_sample_rate: u32) -> Result<Self> {
+        let resampler = Fft::<f32>::new(
+            source_sample_rate as usize,
+            target_sample_rate as usize,
+            4_096,
+            1,
+            FixedSync::Both,
+        )
+        .context("failed to create audio resampler")?;
+        let pending_input_frames = Vec::with_capacity(resampler.input_frames_next());
+        let startup_frames_still_to_skip = resampler.output_delay();
+        Ok(Self {
+            resampler,
+            pending_input_frames,
+            input_frame_count: 0,
+            written_output_frame_count: 0,
+            startup_frames_still_to_skip,
+            expected_output_frame_count: None,
+        })
+    }
+
+    fn push_frame<W: Write + Seek>(
+        &mut self,
+        sample: f32,
+        writer: &mut WavWriter<W>,
+    ) -> Result<()> {
+        self.pending_input_frames.push(sample);
+        self.input_frame_count += 1;
+        if self.pending_input_frames.len() == self.resampler.input_frames_next() {
+            let valid_input_frames = self.pending_input_frames.len();
+            self.process_input_frames(valid_input_frames, writer)?;
+        }
+        Ok(())
+    }
+
+    fn finish<W: Write + Seek>(&mut self, writer: &mut WavWriter<W>) -> Result<()> {
+        let expected_output_frames =
+            (self.resampler.resample_ratio() * self.input_frame_count as f64).ceil() as usize;
+        self.expected_output_frame_count = Some(expected_output_frames);
+        if !self.pending_input_frames.is_empty() {
+            let valid_input_frames = self.pending_input_frames.len();
+            self.process_input_frames(valid_input_frames, writer)?;
+        }
+        while self.written_output_frame_count < expected_output_frames {
+            self.process_input_frames(0, writer)?;
+        }
+        Ok(())
+    }
+
+    fn process_input_frames<W: Write + Seek>(
+        &mut self,
+        valid_input_frames: usize,
+        writer: &mut WavWriter<W>,
+    ) -> Result<()> {
+        let required_input_frames = self.resampler.input_frames_next();
+        let mut input = if valid_input_frames == 0 {
+            vec![0.0; required_input_frames]
+        } else {
+            std::mem::take(&mut self.pending_input_frames)
+        };
+        input.resize(required_input_frames, 0.0);
+        let input = InterleavedOwned::new_from(input, 1, required_input_frames)
+            .context("failed to prepare resampler input")?;
+        let indexing = (valid_input_frames < required_input_frames)
+            .then(|| Indexing::new().partial_len(valid_input_frames));
+        let output = self
+            .resampler
+            .process(&input, indexing.as_ref())
+            .context("failed to resample audio")?;
+        let output_samples = output.take_data();
+        let startup_skip = self.startup_frames_still_to_skip.min(output_samples.len());
+        self.startup_frames_still_to_skip -= startup_skip;
+        let remaining_expected = self
+            .expected_output_frame_count
+            .map(|expected| expected.saturating_sub(self.written_output_frame_count))
+            .unwrap_or(usize::MAX);
+        let writable_count = (output_samples.len() - startup_skip).min(remaining_expected);
+        for sample in output_samples
+            .iter()
+            .skip(startup_skip)
+            .take(writable_count)
+        {
+            write_pcm_sample(writer, *sample)?;
+        }
+        self.written_output_frame_count += writable_count;
+        Ok(())
+    }
+}
+
+fn decode_audio_to_mono_wav(
+    source_path: &Path,
+    output_path: &Path,
+    target_sample_rate: u32,
+) -> Result<()> {
+    let file = std::fs::File::open(source_path)
+        .with_context(|| format!("failed to open audio file {}", source_path.display()))?;
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(extension) = source_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+    {
+        hint.with_extension(extension);
+    }
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            stream,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .context("failed to probe audio format")?;
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .context("audio file has no default track")?;
+    let track_id = track.id;
+    let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .context("failed to create audio decoder")?;
+    let spec = WavSpec {
+        channels: 1,
+        sample_rate: target_sample_rate,
+        bits_per_sample: 16,
+        sample_format: SampleFormat::Int,
+    };
+    let mut writer = WavWriter::create(output_path, spec)
+        .with_context(|| format!("failed to create wav file {}", output_path.display()))?;
+    let mut resampler = (sample_rate != target_sample_rate)
+        .then(|| StreamingMonoResampler::new(sample_rate, target_sample_rate))
+        .transpose()?;
+    let mut decoded_frame_count = 0usize;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break
+            }
+            Err(error) => return Err(error).context("failed to demux audio packets"),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(error) => return Err(error).context("failed to decode audio packet"),
+        };
+        let spec = *decoded.spec();
+        let channel_count = spec.channels.count().max(1);
+        let frames = decoded.frames();
+        let mut sample_buffer = SampleBuffer::<f32>::new(frames as u64, spec);
+        sample_buffer.copy_interleaved_ref(decoded);
+        let interleaved = sample_buffer.samples();
+        for frame in 0..frames {
+            let frame_start = frame * channel_count;
+            let sample_sum = interleaved[frame_start..frame_start + channel_count]
+                .iter()
+                .sum::<f32>();
+            let mono_sample = sample_sum / channel_count as f32;
+            decoded_frame_count += 1;
+            if let Some(resampler) = &mut resampler {
+                resampler.push_frame(mono_sample, &mut writer)?;
+            } else {
+                write_pcm_sample(&mut writer, mono_sample)?;
+            }
+        }
+    }
+    if decoded_frame_count == 0 {
+        bail!("audio file decoded to zero samples");
+    }
+    if let Some(resampler) = &mut resampler {
+        resampler.finish(&mut writer)?;
+    }
+    writer.finalize()?;
+    Ok(())
+}
+
+fn write_pcm_sample<W: Write + Seek>(writer: &mut WavWriter<W>, sample: f32) -> Result<()> {
+    let scaled = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+    writer.write_sample(scaled)?;
+    Ok(())
+}
+
+pub fn prepared_test_tone() -> PreparedAudio {
+    let sample_rate = 16_000usize;
+    let frames = sample_rate / 4;
+    let mut bytes = Vec::with_capacity(frames * 2 + 44);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&((36 + frames * 2) as u32).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&(sample_rate as u32).to_le_bytes());
+    bytes.extend_from_slice(&((sample_rate * 2) as u32).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&((frames * 2) as u32).to_le_bytes());
+    for frame in 0..frames {
+        let sample = ((frame as f32 / sample_rate as f32 * 440.0 * std::f32::consts::TAU).sin()
+            * i16::MAX as f32
+            * 0.2) as i16;
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    PreparedAudio {
+        bytes,
+        mime_type: "audio/wav".to_string(),
+        file_extension: "wav".to_string(),
+        file_name: "connection-test.wav".to_string(),
+        openai_input_audio_format: Some("wav".to_string()),
+        duration_milliseconds: Some(250),
+        passed_through_original: false,
+        temporary_path: None,
+    }
+}
