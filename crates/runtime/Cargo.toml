@@ -23,6 +23,8 @@ url = "2.5"
 flate2 = "1"
 tar = "0.4"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+bytes = "1"
 
 [dev-dependencies]
 tempfile = "3.14"
