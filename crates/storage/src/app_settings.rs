@@ -3,13 +3,13 @@ use crate::atomic_file::write_bytes_atomically;
 use crate::localization::UiLanguage;
 use anyhow::{Context, Result};
 use lyrics_core::api_provider::ApiProviderProfile;
-use lyrics_core::song_queue::EmbeddingPreferences;
+use lyrics_core::song_queue::ExportPreferences;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
+pub const SETTINGS_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ThemePreference {
@@ -78,7 +78,7 @@ pub struct AppSettings {
     pub ui: UiSettings,
     pub api_profiles: Vec<ApiProviderProfile>,
     pub active_api_profile_id: Option<Uuid>,
-    pub embedding: EmbeddingPreferences,
+    pub export_preferences: ExportPreferences,
     pub playback_volume: f32,
     pub max_concurrent_jobs: usize,
     pub updates: UpdateSettings,
@@ -91,7 +91,7 @@ impl Default for AppSettings {
             ui: UiSettings::default(),
             api_profiles: Vec::new(),
             active_api_profile_id: None,
-            embedding: EmbeddingPreferences::default(),
+            export_preferences: ExportPreferences::default(),
             playback_volume: 1.0,
             max_concurrent_jobs: 2,
             updates: UpdateSettings::default(),
@@ -145,19 +145,97 @@ pub fn load_settings(paths: &AppPaths) -> LoadedSettings {
             warning: None,
         };
     };
-    match serde_json::from_slice::<AppSettings>(&bytes) {
-        Ok(settings) if settings.schema_version == SETTINGS_SCHEMA_VERSION => LoadedSettings {
+    let parsed = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .map_err(|error| format!("settings JSON could not be parsed: {error}"));
+    let migrated = parsed.and_then(migrate_settings_value);
+    match migrated {
+        Ok(settings) => LoadedSettings {
             settings,
             warning: None,
         },
-        Ok(_) => {
-            preserve_unreadable_settings(&settings_path, "incompatible settings schema version")
-        }
-        Err(error) => preserve_unreadable_settings(
-            &settings_path,
-            &format!("settings JSON could not be parsed: {error}"),
-        ),
+        Err(message) => preserve_unreadable_settings(&settings_path, &message),
     }
+}
+
+fn migrate_settings_value(mut value: serde_json::Value) -> Result<AppSettings, String> {
+    let version = value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default() as u32;
+    if version == 2 {
+        migrate_v2_settings_value(&mut value)?;
+    } else if version != SETTINGS_SCHEMA_VERSION {
+        return Err("incompatible settings schema version".to_string());
+    }
+    serde_json::from_value::<AppSettings>(value)
+        .map_err(|error| format!("settings JSON could not be parsed: {error}"))
+}
+
+fn migrate_v2_settings_value(value: &mut serde_json::Value) -> Result<(), String> {
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| "settings JSON root must be an object".to_string())?;
+    object.insert(
+        "schema_version".to_string(),
+        serde_json::Value::from(SETTINGS_SCHEMA_VERSION),
+    );
+    let embedding = object
+        .remove("embedding")
+        .unwrap_or_else(|| serde_json::json!({}));
+    let write_lrc_files = embedding
+        .get("also_write_lrc_sidecar")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::from(true));
+    let output_mode = embedding
+        .get("output_mode")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::from("EmbedInPlace"));
+    let create_backup = embedding
+        .get("create_backup_before_in_place_edit")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::from(true));
+    let output_directory = embedding
+        .get("output_directory")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let output_file_name_pattern = embedding
+        .get("output_file_name_pattern")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::from("{filename}"));
+    object.insert(
+        "export_preferences".to_string(),
+        serde_json::json!({
+            "embed_into_audio": true,
+            "audio_embedding_target": output_mode,
+            "create_backup_before_in_place_edit": create_backup,
+            "write_lrc_files": write_lrc_files,
+            "output_directory": output_directory,
+            "output_file_name_pattern": output_file_name_pattern,
+        }),
+    );
+    if let Some(profiles) = object
+        .get_mut("api_profiles")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for profile in profiles {
+            let Some(profile_object) = profile.as_object_mut() else {
+                continue;
+            };
+            let encrypted = profile_object
+                .remove("store_key_in_keychain")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true);
+            profile_object.insert(
+                "api_key_persistence".to_string(),
+                serde_json::Value::from(if encrypted {
+                    "Encrypted"
+                } else {
+                    "SessionOnly"
+                }),
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn save_settings(paths: &AppPaths, settings: &AppSettings) -> Result<()> {

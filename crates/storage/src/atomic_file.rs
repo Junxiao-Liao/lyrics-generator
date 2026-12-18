@@ -41,7 +41,35 @@ pub fn replace_file_atomically(source: &Path, target: &Path) -> Result<()> {
         .with_context(|| format!("failed to replace {} atomically", target.display()))
 }
 
+#[cfg(not(windows))]
 fn replace_file_atomically_inner(source: &Path, target: &Path) -> Result<()> {
     std::fs::rename(source, target)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file_atomically_inner(source: &Path, target: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let wide_path = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let source = wide_path(source);
+    let target = wide_path(target);
+    let moved = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            target.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
     Ok(())
 }
