@@ -3335,7 +3335,7 @@ dependencies = [
 
 [[package]]
 name = "lyrics-generator"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "lyrics_audio"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3370,7 +3370,7 @@ dependencies = [
 
 [[package]]
 name = "lyrics_core"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 dependencies = [
  "semver",
  "serde",
@@ -3379,7 +3379,7 @@ dependencies = [
 
 [[package]]
 name = "lyrics_runtime"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3406,7 +3406,7 @@ dependencies = [
 
 [[package]]
 name = "lyrics_storage"
-version = "0.0.1-alpha.1"
+version = "0.0.1-alpha.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
