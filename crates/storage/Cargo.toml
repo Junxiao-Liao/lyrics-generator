@@ -1,0 +1,16 @@
+[package]
+name = "lyrics_storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+lyrics_core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "linux-native"] }
+time = { version = "0.3.55", features = ["formatting"] }

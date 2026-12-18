@@ -1,0 +1,20 @@
+[package]
+name = "lyrics_audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+lyrics_core = { path = "../core" }
+lyrics_storage = { path = "../storage" }
+uuid.workspace = true
+hound = "3.5"
+lofty = "0.26.0"
+rodio = { version = "0.20.1", default-features = false, features = ["symphonia-all"] }
+symphonia = { version = "0.5", features = ["all"] }
+rubato = "5.1.1"
+sha2.workspace = true

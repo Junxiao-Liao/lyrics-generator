@@ -1,0 +1,59 @@
+[package]
+name = "lyrics-generator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-channel.workspace = true
+lyrics_core = { path = "../core" }
+lyrics_audio = { path = "../audio" }
+lyrics_runtime = { path = "../runtime" }
+lyrics_storage = { path = "../storage" }
+uuid.workspace = true
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+rfd = "0.18.0"
+unicode-segmentation = "1.12"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[package.metadata.packager]
+productName = "Lyrics Generator"
+identifier = "dev.lyrics-generator.app"
+description = "Generate and embed synced lyrics into your songs"
+longDescription = "Lyrics Generator transcribes existing song files into timestamped synced lyrics using audio-capable AI APIs and embeds them directly into your audio files."
+copyright = "Lyrics Generator contributors"
+publisher = "Lyrics Generator contributors"
+homepage = "https://github.com/Junxiao-Liao/lyrics-generator"
+category = "Music"
+
+icons = [
+    "packaging-icons/32x32.png",
+    "packaging-icons/128x128.png",
+    "packaging-icons/128x128@2x.png",
+    "packaging-icons/256x256.png",
+    "packaging-icons/512x512.png",
+    "packaging-icons/icon.icns",
+    "packaging-icons/icon.ico",
+]
+resources = []
+fileAssociations = []
+
+[package.metadata.packager.linux]
+generateDesktopEntry = true
+
+[package.metadata.packager.nsis]
+installerIcon = "packaging-icons/icon.ico"
+displayLanguageSelector = false
+installMode = "currentUser"
+
+[package.metadata.packager.deb]
+desktopTemplate = "packaging-desktop.desktop"
+depends = ["libasound2", "libfontconfig1", "libwayland-client0", "libxcb1", "libxkbcommon0", "libxkbcommon-x11-0", "libvulkan1"]
+section = "sound"
+priority = "optional"
