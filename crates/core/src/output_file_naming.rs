@@ -32,7 +32,11 @@ pub fn render_output_file_name(
         .unwrap_or(stem)
 }
 
-fn render_output_file_stem(pattern: &str, metadata: &SongMetadata, source_path: &Path) -> String {
+pub fn render_output_file_stem(
+    pattern: &str,
+    metadata: &SongMetadata,
+    source_path: &Path,
+) -> String {
     let source_stem = source_path
         .file_stem()
         .and_then(|stem| stem.to_str())

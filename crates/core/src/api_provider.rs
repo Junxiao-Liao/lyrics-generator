@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ApiProviderPreset {
     OpenRouter,
     GoogleGemini,
@@ -20,6 +20,12 @@ pub enum AudioApiProtocol {
     OpenAiCompatibleTranscription,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApiKeyPersistenceMode {
+    Encrypted,
+    SessionOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiProviderProfile {
     pub id: Uuid,
@@ -30,11 +36,16 @@ pub struct ApiProviderProfile {
     pub selected_model_id: String,
     #[serde(default = "default_request_timeout_seconds")]
     pub request_timeout_seconds: u64,
-    pub store_key_in_keychain: bool,
+    #[serde(default = "default_api_key_persistence_mode")]
+    pub api_key_persistence: ApiKeyPersistenceMode,
 }
 
 fn default_request_timeout_seconds() -> u64 {
     180
+}
+
+fn default_api_key_persistence_mode() -> ApiKeyPersistenceMode {
+    ApiKeyPersistenceMode::Encrypted
 }
 
 impl ApiProviderProfile {
@@ -47,12 +58,20 @@ impl ApiProviderProfile {
             base_url: preset.default_base_url().to_string(),
             selected_model_id: String::new(),
             request_timeout_seconds: 180,
-            store_key_in_keychain: true,
+            api_key_persistence: ApiKeyPersistenceMode::Encrypted,
         }
     }
 
+    pub fn has_endpoint(&self) -> bool {
+        !self.base_url.trim().is_empty()
+    }
+
     pub fn is_configured(&self) -> bool {
-        !self.base_url.trim().is_empty() && !self.selected_model_id.trim().is_empty()
+        self.has_endpoint() && !self.selected_model_id.trim().is_empty()
+    }
+
+    pub fn persists_api_keys(&self) -> bool {
+        matches!(self.api_key_persistence, ApiKeyPersistenceMode::Encrypted)
     }
 }
 

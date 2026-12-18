@@ -1,4 +1,6 @@
-use crate::output_file_naming::DEFAULT_OUTPUT_FILE_NAME_PATTERN;
+use crate::output_file_naming::{
+    output_file_name_pattern_is_valid, DEFAULT_OUTPUT_FILE_NAME_PATTERN,
+};
 use crate::refinement::LyricRefinementTurn;
 use crate::song_metadata::SongMetadata;
 use crate::synced_lyrics::{parse_lrc, SyncedLyrics};
@@ -7,30 +9,53 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EmbeddingOutputMode {
+pub enum AudioEmbeddingTarget {
     EmbedInPlace,
     WriteCopyToDirectory,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct EmbeddingPreferences {
-    pub output_mode: EmbeddingOutputMode,
+pub struct ExportPreferences {
+    pub embed_into_audio: bool,
+    pub audio_embedding_target: AudioEmbeddingTarget,
     pub create_backup_before_in_place_edit: bool,
+    pub write_lrc_files: bool,
     pub output_directory: Option<PathBuf>,
     pub output_file_name_pattern: String,
-    pub also_write_lrc_sidecar: bool,
 }
 
-impl Default for EmbeddingPreferences {
+impl Default for ExportPreferences {
     fn default() -> Self {
         Self {
-            output_mode: EmbeddingOutputMode::EmbedInPlace,
+            embed_into_audio: true,
+            audio_embedding_target: AudioEmbeddingTarget::EmbedInPlace,
             create_backup_before_in_place_edit: true,
+            write_lrc_files: true,
             output_directory: None,
             output_file_name_pattern: DEFAULT_OUTPUT_FILE_NAME_PATTERN.to_string(),
-            also_write_lrc_sidecar: true,
         }
+    }
+}
+
+impl ExportPreferences {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.embed_into_audio && !self.write_lrc_files {
+            return Err("select at least one export target".to_string());
+        }
+        if self.embed_into_audio
+            && matches!(
+                self.audio_embedding_target,
+                AudioEmbeddingTarget::WriteCopyToDirectory
+            )
+            && self.output_directory.is_none()
+        {
+            return Err("choose an output directory for embedded copies".to_string());
+        }
+        if !output_file_name_pattern_is_valid(&self.output_file_name_pattern) {
+            return Err("output file naming pattern is invalid".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -38,13 +63,35 @@ impl Default for EmbeddingPreferences {
 pub enum SongQueueStatus {
     Queued,
     PreparingAudio,
-    GeneratingLyrics,
+    WaitingForModel,
+    StreamingLyrics,
     RefiningLyrics,
     ReadyForReview,
-    Embedding,
-    Embedded,
+    Exporting,
+    Exported,
     Failed(String),
     Cancelled,
+}
+
+impl SongQueueStatus {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Self::Queued
+                | Self::PreparingAudio
+                | Self::WaitingForModel
+                | Self::StreamingLyrics
+                | Self::RefiningLyrics
+                | Self::Exporting
+        )
+    }
+
+    pub fn is_generation_active(&self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::PreparingAudio | Self::WaitingForModel | Self::StreamingLyrics
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -55,7 +102,7 @@ pub struct SongQueueItem {
     pub metadata: SongMetadata,
     pub existing_embedded_lyrics: Option<String>,
     pub status: SongQueueStatus,
-    pub progress_fraction: f32,
+    pub streamed_output: String,
     pub generated_lyrics: Option<SyncedLyrics>,
     pub undo_history: Vec<SyncedLyrics>,
     pub redo_history: Vec<SyncedLyrics>,
@@ -77,7 +124,7 @@ impl SongQueueItem {
             metadata,
             existing_embedded_lyrics: None,
             status: SongQueueStatus::Queued,
-            progress_fraction: 0.0,
+            streamed_output: String::new(),
             generated_lyrics: None,
             undo_history: Vec::new(),
             redo_history: Vec::new(),
