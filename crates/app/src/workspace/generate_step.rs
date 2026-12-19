@@ -480,7 +480,7 @@ impl LyricsGeneratorApp {
             .child(
                 div()
                     .flex_1()
-                    .min_h_0()
+                    .min_h(px(120.0))
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -741,7 +741,9 @@ impl LyricsGeneratorApp {
         let track_metadata_preview = track_metadata_preview(song);
         let track_metadata_available = track_metadata_preview.is_some();
         div()
-            .flex_shrink(0.0)
+            .flex_shrink(1.0)
+            .min_h_0()
+            .overflow_hidden()
             .border_b_1()
             .border_color(theme.border_subtle)
             .bg(theme.panel)
@@ -782,6 +784,10 @@ impl LyricsGeneratorApp {
             .when(expanded, |element| {
                 element.child(
                     div()
+                        .id("generation-hints-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
                         .px_3()
                         .pb_3()
                         .flex()
@@ -789,6 +795,7 @@ impl LyricsGeneratorApp {
                         .gap_2()
                         .child(
                             div()
+                                .flex_shrink(0.0)
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -797,6 +804,7 @@ impl LyricsGeneratorApp {
                         )
                         .child(
                             div()
+                                .flex_shrink(0.0)
                                 .flex()
                                 .items_center()
                                 .gap_2()
@@ -822,6 +830,7 @@ impl LyricsGeneratorApp {
                         )
                         .child(
                             div()
+                                .flex_shrink(0.0)
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
@@ -875,6 +884,7 @@ impl LyricsGeneratorApp {
                         )
                         .child(
                             div()
+                                .flex_shrink(0.0)
                                 .flex()
                                 .flex_col()
                                 .gap_1()
