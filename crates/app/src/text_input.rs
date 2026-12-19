@@ -136,6 +136,7 @@ pub struct TextInput {
     last_edit_at: Option<Instant>,
     last_edit_was_character_insertion: bool,
     content_version: u64,
+    last_presented_cursor_state: Option<(usize, u64)>,
     theme: Theme,
     font_scale: f32,
 }
@@ -264,6 +265,7 @@ impl TextInput {
             last_edit_at: None,
             last_edit_was_character_insertion: false,
             content_version: 0,
+            last_presented_cursor_state: None,
             theme: Theme::dark(),
             font_scale: 1.0,
         }
@@ -648,12 +650,30 @@ impl TextInput {
         cx.notify();
     }
 
+    fn vertical_scroll_limit(&self) -> f32 {
+        let Some((layout, bounds)) = self.last_layout.as_ref().zip(self.last_bounds) else {
+            return 0.0;
+        };
+        let content_height = layout
+            .lines
+            .last()
+            .map(|line| line.top + line.height)
+            .unwrap_or_default();
+        (f32::from(content_height) - f32::from(bounds.size.height)).max(0.0)
+    }
+
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.mode.is_multiline() {
             return;
         }
         let delta = event.delta.pixel_delta(px(19.0 * self.font_scale));
-        self.vertical_scroll_offset = (self.vertical_scroll_offset - f32::from(delta.y)).max(0.0);
+        let previous_offset = self.vertical_scroll_offset;
+        let next_offset =
+            (previous_offset - f32::from(delta.y)).clamp(0.0, self.vertical_scroll_limit());
+        if next_offset == previous_offset {
+            return;
+        }
+        self.vertical_scroll_offset = next_offset;
         cx.stop_propagation();
         cx.notify();
     }
@@ -1506,6 +1526,8 @@ pub struct PrepaintState {
     selections: Vec<PaintQuad>,
     scrollbar: Option<PaintQuad>,
     geometry: TextLayoutGeometry,
+    cursor_offset: usize,
+    content_version: u64,
 }
 
 impl Element for TextElement {
@@ -1622,17 +1644,38 @@ impl Element for TextElement {
         let mut vertical_scroll_offset = input.vertical_scroll_offset;
         let visible_width = f32::from(bounds.size.width);
         let visible_height = f32::from(bounds.size.height);
+        let maximum_scroll = if input.mode.is_multiline() {
+            (f32::from(content_height) - visible_height).max(0.0)
+        } else {
+            let text_width = geometry
+                .lines
+                .first()
+                .map(|line| f32::from(line.line_layout.width))
+                .unwrap_or(0.0);
+            (text_width - visible_width).max(0.0)
+        };
         if input.mode.is_multiline() {
             horizontal_scroll_offset = 0.0;
-            let maximum_scroll = (f32::from(content_height) - visible_height).max(0.0);
             vertical_scroll_offset = vertical_scroll_offset.clamp(0.0, maximum_scroll);
-            if let Some(cursor_bounds) = cursor_bounds_in_layout(
+        } else {
+            vertical_scroll_offset = 0.0;
+            horizontal_scroll_offset = horizontal_scroll_offset.min(maximum_scroll);
+        }
+        let cursor_state_changed =
+            input.last_presented_cursor_state != Some((cursor, input.content_version));
+        let cursor_bounds = if cursor_state_changed {
+            cursor_bounds_in_layout(
                 &geometry,
                 display_cursor,
                 bounds,
                 px(horizontal_scroll_offset),
                 px(vertical_scroll_offset),
-            ) {
+            )
+        } else {
+            None
+        };
+        if let Some(cursor_bounds) = cursor_bounds {
+            if input.mode.is_multiline() {
                 let cursor_top = f32::from(cursor_bounds.origin.y - bounds.origin.y);
                 let cursor_bottom = cursor_top + f32::from(cursor_bounds.size.height);
                 if cursor_top < 0.0 {
@@ -1643,23 +1686,7 @@ impl Element for TextElement {
                         - visible_height)
                         .clamp(0.0, maximum_scroll);
                 }
-            }
-        } else {
-            vertical_scroll_offset = 0.0;
-            let text_width = geometry
-                .lines
-                .first()
-                .map(|line| f32::from(line.line_layout.width))
-                .unwrap_or(0.0);
-            let maximum_scroll = (text_width - visible_width).max(0.0);
-            horizontal_scroll_offset = horizontal_scroll_offset.min(maximum_scroll);
-            if let Some(cursor_bounds) = cursor_bounds_in_layout(
-                &geometry,
-                display_cursor,
-                bounds,
-                px(horizontal_scroll_offset),
-                px(vertical_scroll_offset),
-            ) {
+            } else {
                 let cursor_x = f32::from(cursor_bounds.origin.x - bounds.origin.x);
                 if cursor_x > visible_width - 8.0 {
                     horizontal_scroll_offset =
@@ -1732,6 +1759,8 @@ impl Element for TextElement {
             selections,
             scrollbar,
             geometry,
+            cursor_offset: cursor,
+            content_version: input.content_version,
         }
     }
 
@@ -1814,6 +1843,8 @@ impl Element for TextElement {
             input.last_bounds = Some(bounds);
             input.horizontal_scroll_offset = horizontal_scroll_offset;
             input.vertical_scroll_offset = vertical_scroll_offset;
+            input.last_presented_cursor_state =
+                Some((prepaint.cursor_offset, prepaint.content_version));
         });
     }
 }
