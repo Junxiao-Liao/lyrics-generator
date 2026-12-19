@@ -2,6 +2,7 @@ pub mod api_keys;
 pub mod audio_api;
 pub mod audio_chat;
 pub mod batch;
+pub mod chunked_transcription;
 pub mod gemini;
 pub mod http;
 pub mod model_catalog;

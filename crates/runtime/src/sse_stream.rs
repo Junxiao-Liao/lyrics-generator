@@ -51,7 +51,7 @@ pub async fn consume_streaming_json_response<'callback>(
         reject_streaming_payload_error(&value)?;
         let completion = extract_complete(&value)?;
         emit_completion_events(&completion, &mut on_event);
-        validate_stream_completion(&completion, "model response")?;
+        validate_stream_completion(&completion)?;
         Ok(completion)
     }
 }
@@ -106,11 +106,11 @@ async fn read_event_stream<'callback>(
         }
     }
     ensure_operation_not_cancelled(cancellation)?;
-    validate_stream_completion(&completion, "streaming response")?;
+    validate_stream_completion(&completion)?;
     Ok(completion)
 }
 
-fn validate_stream_completion(completion: &StreamCompletion, response_kind: &str) -> Result<()> {
+fn validate_stream_completion(completion: &StreamCompletion) -> Result<()> {
     if !completion.content.trim().is_empty() {
         return Ok(());
     }
@@ -122,7 +122,7 @@ fn validate_stream_completion(completion: &StreamCompletion, response_kind: &str
             .unwrap_or_default();
         bail!("model finished reasoning without emitting lyrics{finish_reason}");
     }
-    bail!("{response_kind} finished without model text");
+    Ok(())
 }
 
 fn emit_completion_events<'callback>(

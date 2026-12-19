@@ -191,7 +191,12 @@ where
     let max_attempts = 3;
     for attempt in 1..=max_attempts {
         ensure_operation_not_cancelled(cancellation)?;
-        match build_request().send().await {
+        let send_result =
+            match send_async_request_with_cancellation(build_request(), cancellation).await {
+                AsyncSendOutcome::Completed(result) => result,
+                AsyncSendOutcome::Cancelled => return Err(OperationCancelled.into()),
+            };
+        match send_result {
             Ok(response)
                 if response.status() == StatusCode::TOO_MANY_REQUESTS
                     || response.status().is_server_error() =>
@@ -212,6 +217,31 @@ where
         }
     }
     unreachable!()
+}
+
+enum AsyncSendOutcome {
+    Completed(std::result::Result<reqwest::Response, reqwest::Error>),
+    Cancelled,
+}
+
+async fn send_async_request_with_cancellation(
+    request: reqwest::RequestBuilder,
+    cancellation: Option<&AtomicBool>,
+) -> AsyncSendOutcome {
+    if cancellation.is_none() {
+        return AsyncSendOutcome::Completed(request.send().await);
+    }
+    let send = request.send();
+    tokio::pin!(send);
+    loop {
+        if cancellation.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return AsyncSendOutcome::Cancelled;
+        }
+        tokio::select! {
+            response = &mut send => return AsyncSendOutcome::Completed(response),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
 }
 
 async fn async_sleep_with_cancellation(

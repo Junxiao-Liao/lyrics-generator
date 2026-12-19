@@ -11,9 +11,10 @@ use lyrics_audio::audio_preparation::prepare_audio_for_upload;
 use lyrics_core::api_provider::{ApiProviderPreset, ApiProviderProfile, AudioModelDescriptor};
 use lyrics_core::refinement::{LyricRefinementTurn, RefinementRole};
 use lyrics_core::song_metadata::is_supported_audio_path;
-use lyrics_core::song_queue::{SongQueueItem, SongQueueStatus};
+use lyrics_core::song_queue::{LanguageScriptHint, SongQueueItem, SongQueueStatus};
 use lyrics_core::synced_lyrics::{
-    count_lyric_changes, extract_lrc_payload, parse_lrc, shift_all_timestamps, SyncedLyrics,
+    count_lyric_changes, extract_lrc_payload, parse_lrc, recompute_inferred_line_endings,
+    shift_all_timestamps, shift_timestamps_from_index, SyncedLyrics,
 };
 use lyrics_runtime::api_keys::{environment_variable_names, resolve_api_key, ResolvedApiKey};
 use lyrics_runtime::audio_api::{
@@ -132,9 +133,10 @@ pub(crate) struct ApplicationTextInputs {
     pub(crate) model_filter_input: Entity<TextInput>,
     pub(crate) request_timeout_input: Entity<TextInput>,
     pub(crate) refinement_input: Entity<TextInput>,
-    pub(crate) song_language_hint_input: Entity<TextInput>,
+    pub(crate) song_reference_lyrics_input: Entity<TextInput>,
     pub(crate) lyric_edit_input: Entity<TextInput>,
     pub(crate) lyric_timestamp_input: Entity<TextInput>,
+    pub(crate) custom_offset_input: Entity<TextInput>,
     pub(crate) output_directory_input: Entity<TextInput>,
     pub(crate) output_file_name_pattern_input: Entity<TextInput>,
 }
@@ -156,9 +158,10 @@ pub struct LyricsGeneratorApp {
     pub(crate) model_filter_input: Entity<TextInput>,
     pub(crate) request_timeout_input: Entity<TextInput>,
     pub(crate) refinement_input: Entity<TextInput>,
-    pub(crate) song_language_hint_input: Entity<TextInput>,
+    pub(crate) song_reference_lyrics_input: Entity<TextInput>,
     pub(crate) lyric_edit_input: Entity<TextInput>,
     pub(crate) lyric_timestamp_input: Entity<TextInput>,
+    pub(crate) custom_offset_input: Entity<TextInput>,
     pub(crate) output_directory_input: Entity<TextInput>,
     pub(crate) output_file_name_pattern_input: Entity<TextInput>,
     pub(crate) output_directory_input_invalid: bool,
@@ -187,6 +190,7 @@ pub struct LyricsGeneratorApp {
     pub(crate) stream_scroll_handle: ScrollHandle,
     pub(crate) reasoning_scroll_handle: ScrollHandle,
     pub(crate) auto_scroll_lyrics: bool,
+    pub(crate) tap_to_sync_active: bool,
     pub(crate) last_auto_scrolled_line: Option<usize>,
     pub(crate) activity_popover_open: bool,
     pub(crate) refinement_running: bool,
@@ -197,6 +201,7 @@ pub struct LyricsGeneratorApp {
     pub(crate) generation_started_at: HashMap<Uuid, Instant>,
     pub(crate) thinking_panel_expanded: bool,
     pub(crate) generation_hints_panel_expanded: bool,
+    pub(crate) language_hint_picker_open: bool,
     pub(crate) font_scale_dragging: bool,
     pub(crate) font_scale_drag_start_x: f32,
     pub(crate) font_scale_drag_start_percent: u16,
@@ -220,9 +225,10 @@ impl LyricsGeneratorApp {
             model_filter_input,
             request_timeout_input,
             refinement_input,
-            song_language_hint_input,
+            song_reference_lyrics_input,
             lyric_edit_input,
             lyric_timestamp_input,
+            custom_offset_input,
             output_directory_input,
             output_file_name_pattern_input,
         } = text_inputs;
@@ -267,9 +273,10 @@ impl LyricsGeneratorApp {
             &model_filter_input,
             &request_timeout_input,
             &refinement_input,
-            &song_language_hint_input,
+            &song_reference_lyrics_input,
             &lyric_edit_input,
             &lyric_timestamp_input,
+            &custom_offset_input,
             &output_directory_input,
             &output_file_name_pattern_input,
         ] {
@@ -363,6 +370,12 @@ impl LyricsGeneratorApp {
             },
         )
         .detach();
+        cx.subscribe(&custom_offset_input, |this, _input, event, cx| {
+            if let TextInputEvent::Submitted = event {
+                this.apply_custom_offset_to_all_lines(cx);
+            }
+        })
+        .detach();
         cx.subscribe(&model_filter_input, |_this, _input, event, cx| {
             if let TextInputEvent::Edited = event {
                 cx.notify();
@@ -375,12 +388,15 @@ impl LyricsGeneratorApp {
             }
         })
         .detach();
-        cx.subscribe(&song_language_hint_input, |this, _input, event, cx| {
+        cx.subscribe(&song_reference_lyrics_input, |this, _input, event, cx| {
             if let TextInputEvent::Edited = event {
-                let language_hint = this.song_language_hint_input.read(cx).content();
+                let text = normalize_reference_lyrics_text(
+                    &this.song_reference_lyrics_input.read(cx).content(),
+                );
                 if let Some(song) = this.selected_song_mut() {
                     if !song.status.is_actively_generating() {
-                        song.generation_hints.language_hint = language_hint;
+                        song.generation_hints.reference_lyrics =
+                            (!text.trim().is_empty()).then_some(text);
                     }
                 }
                 cx.notify();
@@ -437,9 +453,10 @@ impl LyricsGeneratorApp {
             model_filter_input,
             request_timeout_input,
             refinement_input,
-            song_language_hint_input,
+            song_reference_lyrics_input,
             lyric_edit_input,
             lyric_timestamp_input,
+            custom_offset_input,
             output_directory_input,
             output_file_name_pattern_input,
             output_directory_input_invalid: false,
@@ -471,6 +488,7 @@ impl LyricsGeneratorApp {
             stream_scroll_handle: ScrollHandle::new(),
             reasoning_scroll_handle: ScrollHandle::new(),
             auto_scroll_lyrics: true,
+            tap_to_sync_active: false,
             last_auto_scrolled_line: None,
             activity_popover_open: false,
             refinement_running: false,
@@ -481,6 +499,7 @@ impl LyricsGeneratorApp {
             generation_started_at: HashMap::new(),
             thinking_panel_expanded: true,
             generation_hints_panel_expanded: false,
+            language_hint_picker_open: false,
             font_scale_dragging: false,
             font_scale_drag_start_x: 0.0,
             font_scale_drag_start_percent: DEFAULT_FONT_SCALE_PERCENT,
@@ -883,6 +902,7 @@ impl LyricsGeneratorApp {
             self.toast(ToastKind::Warning, self.text("batch-already-running"), cx);
             return;
         }
+        self.language_hint_picker_open = false;
         let api_key = self.resolved_api_key(&profile, cx);
         let first_item_id = items.first().map(|item| item.id);
         for item in &items {
@@ -961,19 +981,38 @@ impl LyricsGeneratorApp {
         cx.notify();
     }
 
-    pub(crate) fn paste_reference_lyrics(&mut self, cx: &mut Context<Self>) {
-        let text = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .unwrap_or_default();
-        let text = normalize_reference_lyrics_text(&text);
-        if text.is_empty() {
-            self.toast(ToastKind::Info, self.text("clipboard-empty"), cx);
-            return;
-        }
+    pub(crate) fn set_selected_language_hint(
+        &mut self,
+        hint: LanguageScriptHint,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(song) = self.selected_song_mut() {
             if !song.status.is_actively_generating() {
-                song.generation_hints.reference_lyrics = Some(text);
+                song.generation_hints.language_hint = hint;
+                self.language_hint_picker_open = false;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_selected_timestamp_alignment_mode(
+        &mut self,
+        mode: lyrics_core::song_queue::TimestampAlignmentMode,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(song) = self.selected_song_mut() {
+            if !song.status.is_actively_generating() {
+                song.generation_hints.timestamp_alignment_mode = mode;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_selected_snap_timestamps_to_onsets(&mut self, cx: &mut Context<Self>) {
+        if let Some(song) = self.selected_song_mut() {
+            if !song.status.is_actively_generating() {
+                song.generation_hints.snap_timestamps_to_onsets =
+                    !song.generation_hints.snap_timestamps_to_onsets;
             }
         }
         cx.notify();
@@ -1003,6 +1042,7 @@ impl LyricsGeneratorApp {
                                     (!text.is_empty()).then_some(text);
                             }
                         }
+                        app.sync_reference_lyrics_input(cx);
                         cx.notify();
                     }
                     Err(error) => {
@@ -1024,6 +1064,7 @@ impl LyricsGeneratorApp {
                 song.generation_hints.reference_lyrics = None;
             }
         }
+        self.sync_reference_lyrics_input(cx);
         cx.notify();
     }
 
@@ -1138,6 +1179,7 @@ impl LyricsGeneratorApp {
                 );
             }
         }
+        self.sync_reference_lyrics_input(cx);
         cx.notify();
     }
 
@@ -1498,9 +1540,10 @@ impl LyricsGeneratorApp {
             &self.model_filter_input,
             &self.request_timeout_input,
             &self.refinement_input,
-            &self.song_language_hint_input,
+            &self.song_reference_lyrics_input,
             &self.lyric_edit_input,
             &self.lyric_timestamp_input,
+            &self.custom_offset_input,
             &self.output_directory_input,
             &self.output_file_name_pattern_input,
         ]
@@ -1612,6 +1655,7 @@ impl LyricsGeneratorApp {
     pub(crate) fn select_song(&mut self, song_id: Uuid, cx: &mut Context<Self>) {
         self.selected_song_id = Some(song_id);
         self.selected_line_index = None;
+        self.tap_to_sync_active = false;
         self.last_auto_scrolled_line = None;
         self.generation_hints_panel_expanded = self
             .songs
@@ -1624,7 +1668,8 @@ impl LyricsGeneratorApp {
                 self.playback_song_id = Some(song_id);
             }
         }
-        self.sync_generation_hint_input(cx);
+        self.language_hint_picker_open = false;
+        self.sync_reference_lyrics_input(cx);
         self.sync_lyric_edit_inputs(cx);
         cx.notify();
     }
@@ -1937,13 +1982,26 @@ impl LyricsGeneratorApp {
         false
     }
 
-    fn sync_generation_hint_input(&mut self, cx: &mut Context<Self>) {
-        let language_hint = self
+    pub(crate) fn sync_reference_lyrics_input(&mut self, cx: &mut Context<Self>) {
+        let (content, read_only) = self
             .selected_song()
-            .map(|song| song.generation_hints.language_hint.clone())
-            .unwrap_or_default();
-        self.song_language_hint_input
-            .update(cx, |input, _cx| input.set_content(&language_hint));
+            .map(|song| {
+                (
+                    song.generation_hints
+                        .reference_lyrics
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_string(),
+                    song.status.is_actively_generating(),
+                )
+            })
+            .unwrap_or_else(|| (String::new(), false));
+        self.song_reference_lyrics_input.update(cx, |input, _cx| {
+            if input.content() != content {
+                input.set_content(&content);
+            }
+            input.set_read_only(read_only);
+        });
     }
 
     fn sync_lyric_edit_inputs(&mut self, cx: &mut Context<Self>) {
@@ -2033,6 +2091,134 @@ impl LyricsGeneratorApp {
                 song.redo_history.clear();
                 song.generated_lyrics = Some(edited);
             }
+        }
+        self.sync_lyric_edit_inputs(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn shift_lines_from_selected(
+        &mut self,
+        offset_milliseconds: i64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_line_index.is_some() && !self.commit_line_edit_inner(cx, false) {
+            return;
+        }
+        let Some(line_index) = self.selected_line_index else {
+            return;
+        };
+        if let Some(song) = self.selected_song_mut() {
+            if let Some(lyrics) = editable_lyrics(song) {
+                if line_index < lyrics.lines.len() {
+                    let edited =
+                        shift_timestamps_from_index(&lyrics, line_index, offset_milliseconds);
+                    song.undo_history.push(lyrics);
+                    song.redo_history.clear();
+                    song.generated_lyrics = Some(edited);
+                }
+            }
+        }
+        self.sync_lyric_edit_inputs(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn apply_custom_offset_to_all_lines(&mut self, cx: &mut Context<Self>) {
+        let Some(offset) = self.read_custom_offset_input(cx) else {
+            return;
+        };
+        self.shift_all_lines(offset, cx);
+    }
+
+    pub(crate) fn apply_custom_offset_from_selected_line(&mut self, cx: &mut Context<Self>) {
+        let Some(offset) = self.read_custom_offset_input(cx) else {
+            return;
+        };
+        self.shift_lines_from_selected(offset, cx);
+    }
+
+    fn read_custom_offset_input(&mut self, cx: &mut Context<Self>) -> Option<i64> {
+        let input = self.custom_offset_input.read(cx).content();
+        let offset = parse_custom_offset_milliseconds(&input);
+        if offset.is_none() {
+            self.toast(ToastKind::Warning, self.text("invalid-custom-offset"), cx);
+        }
+        offset
+    }
+
+    pub(crate) fn toggle_tap_to_sync(&mut self, cx: &mut Context<Self>) {
+        if self.tap_to_sync_active {
+            self.tap_to_sync_active = false;
+            cx.notify();
+            return;
+        }
+        let line_count = self
+            .selected_song()
+            .and_then(editable_lyrics)
+            .map(|lyrics| lyrics.lines.len())
+            .unwrap_or(0);
+        if line_count == 0 {
+            return;
+        }
+        if self
+            .selected_line_index
+            .is_none_or(|line_index| line_index >= line_count)
+        {
+            self.selected_line_index = Some(0);
+        }
+        self.tap_to_sync_active = true;
+        if let Some(line_index) = self.selected_line_index {
+            self.lyrics_scroll_handle.scroll_to_item(line_index);
+        }
+        self.sync_lyric_edit_inputs(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn stamp_tap_to_sync_line(&mut self, cx: &mut Context<Self>) {
+        if !self.tap_to_sync_active {
+            self.toggle_tap_to_sync(cx);
+            return;
+        }
+        if self.selected_line_index.is_none() {
+            self.selected_line_index = Some(0);
+        }
+        if self.selected_line_index.is_some() && !self.commit_line_edit_inner(cx, false) {
+            return;
+        }
+        let Some(line_index) = self.selected_line_index else {
+            return;
+        };
+        let playback_position = self.playback_position_milliseconds;
+        let mut advanced_line_index = None;
+        let mut finished_final_line = false;
+        if let Some(song) = self.selected_song_mut() {
+            if let Some(lyrics) = editable_lyrics(song) {
+                if line_index < lyrics.lines.len() {
+                    let mut edited = lyrics.clone();
+                    edited.lines[line_index].start_milliseconds = playback_position;
+                    if let Some(previous_line) = line_index
+                        .checked_sub(1)
+                        .and_then(|previous_index| edited.lines.get_mut(previous_index))
+                    {
+                        previous_line.end_milliseconds = Some(playback_position);
+                    }
+                    recompute_inferred_line_endings(&mut edited.lines);
+                    song.undo_history.push(lyrics);
+                    song.redo_history.clear();
+                    song.generated_lyrics = Some(edited);
+                    if line_index + 1 < song_line_count(song) {
+                        advanced_line_index = Some(line_index + 1);
+                    } else {
+                        finished_final_line = true;
+                    }
+                }
+            }
+        }
+        if let Some(next_line_index) = advanced_line_index {
+            self.selected_line_index = Some(next_line_index);
+            self.lyrics_scroll_handle.scroll_to_item(next_line_index);
+        }
+        if finished_final_line {
+            self.tap_to_sync_active = false;
         }
         self.sync_lyric_edit_inputs(cx);
         cx.notify();
@@ -2287,12 +2473,46 @@ fn collect_audio_paths_inner(
     }
 }
 
-fn normalize_reference_lyrics_text(text: &str) -> String {
-    text.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .trim_matches('\n')
+fn parse_custom_offset_milliseconds(input: &str) -> Option<i64> {
+    let compact = input
         .trim()
-        .to_string()
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if compact.is_empty() {
+        return None;
+    }
+    let (sign, unsigned) = if let Some(unsigned) = compact.strip_prefix('-') {
+        (-1.0, unsigned)
+    } else {
+        (1.0, compact.strip_prefix('+').unwrap_or(&compact))
+    };
+    if unsigned.is_empty() {
+        return None;
+    }
+    let (value_text, multiplier) = if let Some(value) = unsigned.strip_suffix("ms") {
+        (value, 1.0)
+    } else if let Some(value) = unsigned.strip_suffix('s') {
+        (value, 1000.0)
+    } else {
+        (unsigned, 1.0)
+    };
+    let value = value_text.parse::<f64>().ok()?;
+    if !value.is_finite() || value.abs() > 86_400_000.0 {
+        return None;
+    }
+    Some((sign * value * multiplier).round() as i64)
+}
+
+fn song_line_count(song: &lyrics_core::song_queue::SongQueueItem) -> usize {
+    editable_lyrics(song)
+        .map(|lyrics| lyrics.lines.len())
+        .unwrap_or(0)
+}
+
+fn normalize_reference_lyrics_text(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 pub(crate) fn format_duration_milliseconds(milliseconds: u64) -> String {
@@ -2308,6 +2528,9 @@ impl Focusable for LyricsGeneratorApp {
 
 impl Render for LyricsGeneratorApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.workspace_step != WorkspaceStep::Adjust {
+            self.tap_to_sync_active = false;
+        }
         let theme = self.theme(window);
         let compact_top_bar = window.viewport_size().width < px(1050.0);
         let content = match self.active_tab {
@@ -2327,7 +2550,17 @@ impl Render for LyricsGeneratorApp {
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let playback_shortcut_context = this.active_tab == AppTab::Workspace
                     && this.workspace_step == WorkspaceStep::Adjust;
-                if event.keystroke.key == "space"
+                let tap_to_sync_key_pressed = event.keystroke.key == "t"
+                    || (event.keystroke.key == "enter" && this.tap_to_sync_active);
+                if tap_to_sync_key_pressed
+                    && playback_shortcut_context
+                    && !event.keystroke.modifiers.modified()
+                    && !event.is_held
+                    && !this.text_input_focused(window, cx)
+                {
+                    this.stamp_tap_to_sync_line(cx);
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "space"
                     && playback_shortcut_context
                     && !event.keystroke.modifiers.modified()
                     && !event.is_held
@@ -2361,12 +2594,20 @@ impl Render for LyricsGeneratorApp {
                     this.adjust_playback_volume(offset, cx);
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
-                    if this.activity_popover_open {
+                    if this.language_hint_picker_open {
+                        this.language_hint_picker_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if this.activity_popover_open {
                         this.activity_popover_open = false;
                         cx.stop_propagation();
                         cx.notify();
                     } else if this.refinement_drawer_open {
                         this.refinement_drawer_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if this.tap_to_sync_active {
+                        this.tap_to_sync_active = false;
                         cx.stop_propagation();
                         cx.notify();
                     } else if this.selected_line_index.is_some() {

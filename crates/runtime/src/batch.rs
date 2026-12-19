@@ -1,13 +1,21 @@
 use crate::api_keys::ResolvedApiKey;
-use crate::audio_api::{transcribe_audio, StreamEvent, StreamEventHandler};
+use crate::audio_api::{
+    transcribe_audio_with_context, StreamEvent, StreamEventHandler, TranscriptionContext,
+};
+use crate::chunked_transcription::{transcribe_audio_in_chunks, ChunkedTranscriptionInput};
 use anyhow::{Context, Result};
-use lyrics_audio::audio_preparation::{prepare_audio_for_upload, PreparedAudio};
+use lyrics_audio::audio_activity::analyze_mono_audio_activity;
+use lyrics_audio::audio_chunking::plan_audio_chunks;
+use lyrics_audio::audio_preparation::{
+    decode_audio_to_mono_samples, prepare_audio_for_upload, PreparedAudio,
+};
 use lyrics_audio::lyric_embedding::{export_song_lyrics, LyricExportResult};
 use lyrics_core::api_provider::ApiProviderProfile;
 use lyrics_core::song_queue::{
-    ExportPreferences, GenerationDiagnostics, SongQueueItem, SongQueueStatus,
+    resolve_use_chunked_windows, ExportPreferences, GenerationDiagnostics, SongQueueItem,
+    SongQueueStatus,
 };
-use lyrics_core::synced_lyrics::SyncedLyrics;
+use lyrics_core::synced_lyrics::{snap_timestamps_to_onsets, SyncedLyrics};
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -278,9 +286,50 @@ fn process_generation_job(
             message: "Preparing audio".to_string(),
         },
     );
-    let prepared_audio =
-        prepare_audio_for_upload(&job.item.source_path, profile.protocol, temp_audio_dir)
-            .context("failed to prepare audio for upload")?;
+    let decoded_audio = if matches!(
+        profile.protocol,
+        lyrics_core::api_provider::AudioApiProtocol::OpenAiCompatibleTranscription
+    ) {
+        None
+    } else {
+        decode_audio_to_mono_samples(&job.item.source_path, 16_000).ok()
+    };
+    let audio_activity = decoded_audio
+        .as_ref()
+        .map(|decoded| analyze_mono_audio_activity(&decoded.samples, decoded.sample_rate_hz));
+    let track_duration_milliseconds = decoded_audio
+        .as_ref()
+        .map(|decoded| decoded.duration_milliseconds())
+        .or(job.item.metadata.duration_milliseconds)
+        .unwrap_or(0);
+    let use_chunked_windows = decoded_audio.is_some()
+        && resolve_use_chunked_windows(
+            job.item.generation_hints.timestamp_alignment_mode,
+            profile.protocol,
+            track_duration_milliseconds,
+        );
+    let windows = if use_chunked_windows {
+        let audio_activity = audio_activity
+            .as_ref()
+            .expect("chunking requires audio activity analysis");
+        plan_audio_chunks(
+            track_duration_milliseconds,
+            &audio_activity.active_regions,
+            50_000,
+            8_000,
+        )
+    } else {
+        Vec::new()
+    };
+    let chunked_windows_active = windows.len() > 1;
+    let prepared_audio = if chunked_windows_active {
+        None
+    } else {
+        Some(
+            prepare_audio_for_upload(&job.item.source_path, profile.protocol, temp_audio_dir)
+                .context("failed to prepare audio for upload")?,
+        )
+    };
     ensure_not_cancelled(job, batch_cancelled)?;
     send_event(
         sender,
@@ -290,7 +339,10 @@ fn process_generation_job(
             message: "Waiting for model".to_string(),
         },
     );
-    let diagnostics = generation_diagnostics_for_prepared_audio(&prepared_audio);
+    let diagnostics = prepared_audio
+        .as_ref()
+        .map(generation_diagnostics_for_prepared_audio)
+        .unwrap_or_else(|| generation_diagnostics_for_chunked_windows(&windows));
     send_event(
         sender,
         BatchEvent::GenerationDiagnosticsUpdated {
@@ -302,15 +354,55 @@ fn process_generation_job(
     let result = {
         let mut event_callback = |event: StreamEvent<'_>| stream_forwarder.push_event(event);
         let event_callback: &mut StreamEventHandler<'_> = &mut event_callback;
-        transcribe_audio(
-            profile,
-            api_key,
-            &prepared_audio,
-            Some(&job.item.generation_hints),
-            Some(&job.item.metadata),
-            Some(job.cancellation.as_ref()),
-            Some(event_callback),
-        )
+        let transcription_result = if chunked_windows_active {
+            let decoded_audio = decoded_audio
+                .as_ref()
+                .expect("chunking requires decoded audio");
+            let audio_activity = audio_activity
+                .as_ref()
+                .expect("chunking requires audio activity analysis");
+            transcribe_audio_in_chunks(
+                profile,
+                api_key,
+                ChunkedTranscriptionInput {
+                    decoded_audio,
+                    windows: &windows,
+                    audio_activity,
+                },
+                TranscriptionContext {
+                    generation_hints: Some(&job.item.generation_hints),
+                    metadata: Some(&job.item.metadata),
+                    ..TranscriptionContext::default()
+                },
+                Some(job.cancellation.as_ref()),
+                Some(event_callback),
+            )
+        } else {
+            let prepared_audio = prepared_audio
+                .as_ref()
+                .expect("single-pass transcription requires prepared audio");
+            transcribe_audio_with_context(
+                profile,
+                api_key,
+                prepared_audio,
+                TranscriptionContext {
+                    generation_hints: Some(&job.item.generation_hints),
+                    metadata: Some(&job.item.metadata),
+                    audio_activity: audio_activity.as_ref(),
+                    chunk_window: None,
+                },
+                Some(job.cancellation.as_ref()),
+                Some(event_callback),
+            )
+        };
+        transcription_result.map(|lyrics| {
+            if job.item.generation_hints.snap_timestamps_to_onsets {
+                if let Some(activity) = audio_activity.as_ref() {
+                    return snap_timestamps_to_onsets(&lyrics, &activity.onset_milliseconds, 350);
+                }
+            }
+            lyrics
+        })
     };
     stream_forwarder.flush();
     let lyrics = result.context("audio model transcription failed")?;
@@ -494,6 +586,29 @@ fn handle_job_result(
     }
 }
 
+fn generation_diagnostics_for_chunked_windows(
+    windows: &[lyrics_audio::audio_chunking::AudioChunkWindow],
+) -> GenerationDiagnostics {
+    GenerationDiagnostics {
+        prepared_format: "wav chunks".to_string(),
+        prepared_size_bytes: windows
+            .iter()
+            .map(|window| {
+                let samples = window
+                    .end_milliseconds
+                    .saturating_sub(window.start_milliseconds)
+                    .saturating_mul(16);
+                samples as usize * 2 + 44
+            })
+            .sum(),
+        prepared_sample_rate_hz: Some(16_000),
+        passed_through_original: false,
+        finish_reason: None,
+        completed_chunks: Some(0),
+        total_chunks: Some(windows.len()),
+    }
+}
+
 fn generation_diagnostics_for_prepared_audio(
     prepared_audio: &PreparedAudio,
 ) -> GenerationDiagnostics {
@@ -503,6 +618,8 @@ fn generation_diagnostics_for_prepared_audio(
         prepared_sample_rate_hz: prepared_audio.sample_rate_hz,
         passed_through_original: prepared_audio.passed_through_original,
         finish_reason: None,
+        completed_chunks: None,
+        total_chunks: None,
     }
 }
 
@@ -515,6 +632,7 @@ struct StreamEventForwarder {
     last_flush: Instant,
     thinking_status_sent: bool,
     streaming_status_sent: bool,
+    active_chunk_progress: Option<(usize, usize)>,
 }
 
 impl StreamEventForwarder {
@@ -532,6 +650,7 @@ impl StreamEventForwarder {
             last_flush: Instant::now(),
             thinking_status_sent: false,
             streaming_status_sent: false,
+            active_chunk_progress: None,
         }
     }
 
@@ -540,6 +659,10 @@ impl StreamEventForwarder {
             StreamEvent::Reasoning(chunk) => self.push_reasoning_chunk(chunk),
             StreamEvent::Content(chunk) => self.push_content_chunk(chunk),
             StreamEvent::FinishReason(reason) => self.record_finish_reason(reason),
+            StreamEvent::ChunkProgress {
+                completed_chunks,
+                total_chunks,
+            } => self.record_chunk_progress(completed_chunks, total_chunks),
         }
     }
 
@@ -554,7 +677,7 @@ impl StreamEventForwarder {
                 BatchEvent::JobStatus {
                     song_id: self.song_id,
                     status: SongQueueStatus::Thinking,
-                    message: "Thinking".to_string(),
+                    message: self.status_message("Thinking"),
                 },
             );
         }
@@ -579,7 +702,7 @@ impl StreamEventForwarder {
                 BatchEvent::JobStatus {
                     song_id: self.song_id,
                     status: SongQueueStatus::StreamingLyrics,
-                    message: "Streaming lyrics".to_string(),
+                    message: self.status_message("Streaming lyrics"),
                 },
             );
         }
@@ -590,6 +713,41 @@ impl StreamEventForwarder {
         {
             self.flush_content();
         }
+    }
+
+    fn record_chunk_progress(&mut self, completed_chunks: usize, total_chunks: usize) {
+        self.flush();
+        self.diagnostics.completed_chunks = Some(completed_chunks);
+        self.diagnostics.total_chunks = Some(total_chunks);
+        self.active_chunk_progress =
+            (completed_chunks < total_chunks).then_some((completed_chunks + 1, total_chunks));
+        send_event(
+            &self.sender,
+            BatchEvent::GenerationDiagnosticsUpdated {
+                song_id: self.song_id,
+                diagnostics: self.diagnostics.clone(),
+            },
+        );
+        if let Some((current_chunk, total_chunks)) = self.active_chunk_progress {
+            send_event(
+                &self.sender,
+                BatchEvent::JobStatus {
+                    song_id: self.song_id,
+                    status: SongQueueStatus::WaitingForModel,
+                    message: format!("Chunk {current_chunk}/{total_chunks} · Waiting"),
+                },
+            );
+        }
+        self.thinking_status_sent = false;
+        self.streaming_status_sent = false;
+    }
+
+    fn status_message(&self, phase: &str) -> String {
+        self.active_chunk_progress
+            .map(|(current_chunk, total_chunks)| {
+                format!("Chunk {current_chunk}/{total_chunks} · {phase}")
+            })
+            .unwrap_or_else(|| phase.to_string())
     }
 
     fn record_finish_reason(&mut self, reason: &str) {

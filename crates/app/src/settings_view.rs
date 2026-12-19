@@ -644,13 +644,17 @@ impl LyricsGeneratorApp {
             ),
             (&self.refinement_input, self.text("follow-up-placeholder")),
             (
-                &self.song_language_hint_input,
-                self.text("language-hint-placeholder"),
+                &self.song_reference_lyrics_input,
+                self.text("reference-lyrics-placeholder"),
             ),
             (&self.lyric_edit_input, self.text("lyric-edit-placeholder")),
             (
                 &self.lyric_timestamp_input,
                 self.text("timestamp-placeholder"),
+            ),
+            (
+                &self.custom_offset_input,
+                self.text("custom-offset-placeholder"),
             ),
             (
                 &self.output_directory_input,
@@ -684,9 +688,10 @@ impl LyricsGeneratorApp {
             &self.model_filter_input,
             &self.request_timeout_input,
             &self.refinement_input,
-            &self.song_language_hint_input,
+            &self.song_reference_lyrics_input,
             &self.lyric_edit_input,
             &self.lyric_timestamp_input,
+            &self.custom_offset_input,
             &self.output_directory_input,
             &self.output_file_name_pattern_input,
         ] {

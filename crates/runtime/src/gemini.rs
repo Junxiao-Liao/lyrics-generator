@@ -1,5 +1,7 @@
 use crate::api_keys::ResolvedApiKey;
-use crate::audio_api::{LyricRefinementRequest, StreamEventHandler};
+use crate::audio_api::{
+    LyricRefinementRequest, NoTimestampedLyrics, StreamEventHandler, TranscriptionContext,
+};
 use crate::http::{
     blocking_client, endpoint_url, ensure_operation_not_cancelled, execute_async_with_retries,
     execute_with_retries, expect_async_success, expect_success, normalize_base_url,
@@ -11,8 +13,6 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 use lyrics_audio::audio_preparation::{PreparedAudio, DEFAULT_INLINE_LIMIT_BYTES};
 use lyrics_core::api_provider::ApiProviderProfile;
-use lyrics_core::song_metadata::SongMetadata;
-use lyrics_core::song_queue::SongGenerationHints;
 use lyrics_core::synced_lyrics::{extract_lrc_payload, parse_lrc, SyncedLyrics};
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
@@ -23,8 +23,7 @@ pub fn transcribe_with_gemini<'stream>(
     profile: &ApiProviderProfile,
     api_key: Option<&ResolvedApiKey>,
     prepared_audio: &PreparedAudio,
-    generation_hints: Option<&SongGenerationHints>,
-    metadata: Option<&SongMetadata>,
+    transcription_context: TranscriptionContext<'_>,
     cancellation: Option<&AtomicBool>,
     on_event: Option<&'stream mut StreamEventHandler<'stream>>,
 ) -> Result<SyncedLyrics> {
@@ -34,8 +33,10 @@ pub fn transcribe_with_gemini<'stream>(
         prepared_audio,
         &transcription_prompt(
             prepared_audio.duration_milliseconds,
-            generation_hints,
-            metadata,
+            transcription_context.generation_hints,
+            transcription_context.metadata,
+            transcription_context.audio_activity,
+            transcription_context.chunk_window,
         ),
         cancellation,
         on_event,
@@ -359,7 +360,8 @@ fn gemini_upload_endpoint(base_url: &str) -> Result<url::Url> {
 }
 
 fn parse_lrc_response(response_text: &str) -> Result<SyncedLyrics> {
-    let payload = extract_lrc_payload(response_text)
-        .context("model response did not contain timestamped LRC lines")?;
+    let Some(payload) = extract_lrc_payload(response_text) else {
+        return Err(NoTimestampedLyrics.into());
+    };
     parse_lrc(&payload).context("model response LRC could not be parsed")
 }

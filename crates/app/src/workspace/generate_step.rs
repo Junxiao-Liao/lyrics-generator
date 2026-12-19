@@ -1,13 +1,15 @@
 use crate::app_view::{AppTab, LyricsGeneratorApp};
 use crate::theme::Theme;
 use crate::ui_controls::{
-    body_text, button_with_handler, caption_text, status_badge, truncate_middle_for_width,
-    ButtonTone,
+    body_text, button_with_handler, caption_text, chip_with_handler, status_badge,
+    truncate_middle_for_width, ButtonTone,
 };
 use crate::workspace::{queue_status_label, song_display_name, WorkspaceStep};
 use gpui::{div, prelude::*, px, AnyElement, Context};
 use lyrics_core::api_provider::AudioApiProtocol;
-use lyrics_core::song_queue::{SongQueueItem, SongQueueStatus};
+use lyrics_core::song_queue::{
+    LanguageScriptHint, SongQueueItem, SongQueueStatus, TimestampAlignmentMode,
+};
 use lyrics_core::synced_lyrics::{extract_lrc_payload, parse_lrc};
 
 impl LyricsGeneratorApp {
@@ -115,133 +117,150 @@ impl LyricsGeneratorApp {
 
     fn generation_song_list(&mut self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let batch_active = self.batch_runner.is_active();
-        let rows = self
-            .songs
-            .iter()
-            .map(|song| {
-                let song_id = song.id;
-                let selected = self.selected_song_id == Some(song_id);
-                let status_color = match &song.status {
-                    SongQueueStatus::Exported => theme.status_success,
-                    SongQueueStatus::Failed(_) => theme.status_error,
-                    SongQueueStatus::Cancelled => theme.text_muted,
-                    SongQueueStatus::ReadyForReview => theme.status_success,
-                    _ => theme.status_warning,
-                };
-                let elapsed = self.generation_elapsed_label(song_id);
-                let streamed_lines = song
-                    .streamed_output
-                    .lines()
-                    .filter(|line| line.trim_start().starts_with('['))
-                    .count();
-                let mut status_detail = queue_status_label(self, &song.status).to_string();
-                if let Some(elapsed) = elapsed {
-                    status_detail.push_str(&format!(" · {elapsed}s"));
-                }
-                if matches!(song.status, SongQueueStatus::StreamingLyrics) {
-                    status_detail.push_str(&format!(
-                        " · {} {}",
-                        streamed_lines,
-                        self.text("lines-count")
-                    ));
-                }
-                if matches!(song.status, SongQueueStatus::Thinking) {
-                    status_detail.push_str(&format!(
-                        " · {} {}",
-                        song.streamed_reasoning.chars().count(),
-                        self.text("chars-count")
-                    ));
-                }
-                div()
-                    .id(("generate-song-row", song_id.as_u128() as u64))
-                    .p_3()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(if selected {
-                        theme.accent_primary
-                    } else {
-                        theme.border_subtle
-                    })
-                    .bg(if selected {
-                        theme.accent_subtle
-                    } else {
-                        theme.panel
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_song(song_id, cx)))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().min_w_0().overflow_hidden().truncate().child(
-                                body_text(
-                                    theme,
-                                    truncate_middle_for_width(&song_display_name(song), 28),
+        let rows =
+            self.songs
+                .iter()
+                .map(|song| {
+                    let song_id = song.id;
+                    let selected = self.selected_song_id == Some(song_id);
+                    let status_color = match &song.status {
+                        SongQueueStatus::Exported => theme.status_success,
+                        SongQueueStatus::Failed(_) => theme.status_error,
+                        SongQueueStatus::Cancelled => theme.text_muted,
+                        SongQueueStatus::ReadyForReview => theme.status_success,
+                        _ => theme.status_warning,
+                    };
+                    let elapsed = self.generation_elapsed_label(song_id);
+                    let streamed_lines = song
+                        .streamed_output
+                        .lines()
+                        .filter(|line| line.trim_start().starts_with('['))
+                        .count();
+                    let mut status_detail = queue_status_label(self, &song.status).to_string();
+                    if let Some(elapsed) = elapsed {
+                        status_detail.push_str(&format!(" · {elapsed}s"));
+                    }
+                    if matches!(song.status, SongQueueStatus::StreamingLyrics) {
+                        status_detail.push_str(&format!(
+                            " · {} {}",
+                            streamed_lines,
+                            self.text("lines-count")
+                        ));
+                    }
+                    if matches!(song.status, SongQueueStatus::Thinking) {
+                        status_detail.push_str(&format!(
+                            " · {} {}",
+                            song.streamed_reasoning.chars().count(),
+                            self.text("chars-count")
+                        ));
+                    }
+                    if song.status.is_actively_generating() {
+                        if let Some((completed_chunks, total_chunks)) =
+                            song.generation_diagnostics
+                                .as_ref()
+                                .and_then(|diagnostics| {
+                                    diagnostics.total_chunks.filter(|total| *total > 1).map(
+                                        |total| (diagnostics.completed_chunks.unwrap_or(0), total),
+                                    )
+                                })
+                        {
+                            let current_chunk = (completed_chunks + 1).min(total_chunks);
+                            status_detail.push_str(&format!(
+                                " · {} {current_chunk}/{total_chunks}",
+                                self.text("chunk-progress")
+                            ));
+                        }
+                    }
+                    div()
+                        .id(("generate-song-row", song_id.as_u128() as u64))
+                        .p_3()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(if selected {
+                            theme.accent_primary
+                        } else {
+                            theme.border_subtle
+                        })
+                        .bg(if selected {
+                            theme.accent_subtle
+                        } else {
+                            theme.panel
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_song(song_id, cx)))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().overflow_hidden().truncate().child(
+                                    body_text(
+                                        theme,
+                                        truncate_middle_for_width(&song_display_name(song), 28),
+                                    ),
+                                ))
+                                .child(status_badge(theme, status_detail, status_color)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .when(
+                                    generation_job_cancellable(&song.status, batch_active),
+                                    |element| {
+                                        element.child(button_with_handler(
+                                            theme,
+                                            self.text("stop"),
+                                            ButtonTone::Danger,
+                                            true,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.batch_runner.cancel_song(song_id);
+                                                cx.notify();
+                                            }),
+                                        ))
+                                    },
+                                )
+                                .when(
+                                    matches!(song.status, SongQueueStatus::Queued) && !batch_active,
+                                    |element| {
+                                        element.child(button_with_handler(
+                                            theme,
+                                            self.text("generate"),
+                                            ButtonTone::Secondary,
+                                            true,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.generate_song(song_id, cx)
+                                            }),
+                                        ))
+                                    },
+                                )
+                                .when(
+                                    matches!(
+                                        song.status,
+                                        SongQueueStatus::Failed(_)
+                                            | SongQueueStatus::Cancelled
+                                            | SongQueueStatus::ReadyForReview
+                                    ) && !batch_active,
+                                    |element| {
+                                        element.child(button_with_handler(
+                                            theme,
+                                            self.text("retry"),
+                                            ButtonTone::Secondary,
+                                            true,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.generate_song(song_id, cx)
+                                            }),
+                                        ))
+                                    },
                                 ),
-                            ))
-                            .child(status_badge(theme, status_detail, status_color)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .when(
-                                generation_job_cancellable(&song.status, batch_active),
-                                |element| {
-                                    element.child(button_with_handler(
-                                        theme,
-                                        self.text("stop"),
-                                        ButtonTone::Danger,
-                                        true,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.batch_runner.cancel_song(song_id);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                },
-                            )
-                            .when(
-                                matches!(song.status, SongQueueStatus::Queued) && !batch_active,
-                                |element| {
-                                    element.child(button_with_handler(
-                                        theme,
-                                        self.text("generate"),
-                                        ButtonTone::Secondary,
-                                        true,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.generate_song(song_id, cx)
-                                        }),
-                                    ))
-                                },
-                            )
-                            .when(
-                                matches!(
-                                    song.status,
-                                    SongQueueStatus::Failed(_)
-                                        | SongQueueStatus::Cancelled
-                                        | SongQueueStatus::ReadyForReview
-                                ) && !batch_active,
-                                |element| {
-                                    element.child(button_with_handler(
-                                        theme,
-                                        self.text("retry"),
-                                        ButtonTone::Secondary,
-                                        true,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.generate_song(song_id, cx)
-                                        }),
-                                    ))
-                                },
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .collect::<Vec<_>>();
+                        )
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>();
         div()
             .w(px(290.0 * theme.font_scale.clamp(1.0, 1.35)))
             .flex_shrink(0.0)
@@ -512,6 +531,18 @@ impl LyricsGeneratorApp {
         if let Some(sample_rate_hz) = diagnostics.prepared_sample_rate_hz {
             parts.push(format_sample_rate(sample_rate_hz));
         }
+        if let Some(total_chunks) = diagnostics.total_chunks.filter(|total| *total > 1) {
+            let completed_chunks = diagnostics.completed_chunks.unwrap_or(0);
+            let current_chunk = if song.status.is_actively_generating() {
+                (completed_chunks + 1).min(total_chunks)
+            } else {
+                completed_chunks.min(total_chunks)
+            };
+            parts.push(format!(
+                "{} {current_chunk}/{total_chunks}",
+                self.text("chunk-progress")
+            ));
+        }
         if let Some(finish_reason) = &diagnostics.finish_reason {
             parts.push(format!(
                 "{}: {finish_reason}",
@@ -637,35 +668,76 @@ impl LyricsGeneratorApp {
         let expanded = self.generation_hints_panel_expanded;
         let editable = !song.status.is_actively_generating();
         let hints_active = song.generation_hints.has_any_hint();
-        let language_control = if editable {
-            self.song_language_hint_input.clone().into_any_element()
-        } else {
-            div()
-                .h(px(24.0 * theme.font_scale + 8.0))
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
-                .px_2()
-                .flex()
-                .items_center()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(theme.border_subtle)
-                .bg(theme.elevated)
-                .text_color(theme.text_muted)
-                .text_size(px(theme.scaled_font_size(13.0)))
-                .child(if song.generation_hints.language_hint.is_empty() {
-                    self.text("language-hint-placeholder").to_string()
-                } else {
-                    song.generation_hints.language_hint.clone()
-                })
-                .into_any_element()
-        };
-        let reference_info = song
+        let selected_language_hint = song.generation_hints.language_hint;
+        let selected_language_label = self
+            .text(selected_language_hint.localization_key())
+            .to_string();
+        let language_picker_open = self.language_hint_picker_open;
+        let language_control = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(button_with_handler(
+                        theme,
+                        format!("{selected_language_label} ▾"),
+                        if language_picker_open {
+                            ButtonTone::Primary
+                        } else {
+                            ButtonTone::Secondary
+                        },
+                        editable,
+                        cx.listener(|this, _, _, cx| {
+                            this.language_hint_picker_open = !this.language_hint_picker_open;
+                            cx.notify();
+                        }),
+                    ))
+                    .when(selected_language_hint.is_explicit(), |element| {
+                        element.child(button_with_handler(
+                            theme,
+                            self.text("reset"),
+                            ButtonTone::Ghost,
+                            editable,
+                            cx.listener(|this, _, _, cx| {
+                                this.set_selected_language_hint(LanguageScriptHint::AutoDetect, cx)
+                            }),
+                        ))
+                    }),
+            )
+            .when(language_picker_open && editable, |element| {
+                element.child(
+                    div()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .bg(theme.elevated)
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(LanguageScriptHint::ALL.iter().copied().map(|hint| {
+                            chip_with_handler(
+                                theme,
+                                self.text(hint.localization_key()),
+                                hint == selected_language_hint,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.set_selected_language_hint(hint, cx)
+                                }),
+                            )
+                        })),
+                )
+            })
+            .into_any_element();
+        let reference_summary = song
             .generation_hints
             .reference_lyrics
             .as_deref()
-            .map(reference_lyrics_preview);
+            .map(reference_lyrics_summary);
         let track_metadata_preview = track_metadata_preview(song);
         let track_metadata_available = track_metadata_preview.is_some();
         div()
@@ -751,23 +823,84 @@ impl LyricsGeneratorApp {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(caption_text(theme, self.text("alignment-mode")))
+                                .children(
+                                    [
+                                        (TimestampAlignmentMode::Auto, self.text("alignment-auto")),
+                                        (
+                                            TimestampAlignmentMode::SinglePass,
+                                            self.text("alignment-single-pass"),
+                                        ),
+                                        (
+                                            TimestampAlignmentMode::ChunkedWindows,
+                                            self.text("alignment-chunked"),
+                                        ),
+                                    ]
+                                    .into_iter()
+                                    .map(|(mode, label)| {
+                                        button_with_handler(
+                                            theme,
+                                            label,
+                                            if song.generation_hints.timestamp_alignment_mode
+                                                == mode
+                                            {
+                                                ButtonTone::Primary
+                                            } else {
+                                                ButtonTone::Secondary
+                                            },
+                                            editable,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.set_selected_timestamp_alignment_mode(mode, cx)
+                                            }),
+                                        )
+                                        .into_any_element()
+                                    }),
+                                )
+                                .child(button_with_handler(
+                                    theme,
+                                    self.text("snap-to-onsets"),
+                                    if song.generation_hints.snap_timestamps_to_onsets {
+                                        ButtonTone::Primary
+                                    } else {
+                                        ButtonTone::Secondary
+                                    },
+                                    editable,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_selected_snap_timestamps_to_onsets(cx)
+                                    }),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(caption_text(theme, self.text("reference-lyrics")))
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
                                         .gap_2()
-                                        .child(button_with_handler(
-                                            theme,
-                                            self.text("paste-reference-lyrics"),
-                                            ButtonTone::Secondary,
-                                            editable,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.paste_reference_lyrics(cx)
-                                            }),
-                                        ))
+                                        .child(caption_text(theme, self.text("reference-lyrics")))
+                                        .when_some(
+                                            reference_summary,
+                                            |element, (lines, characters)| {
+                                                element.child(caption_text(
+                                                    theme,
+                                                    format!(
+                                                        "{} {} · {} {}",
+                                                        lines,
+                                                        self.text("lines-count"),
+                                                        characters,
+                                                        self.text("chars-count")
+                                                    ),
+                                                ))
+                                            },
+                                        )
+                                        .child(div().flex_1().min_w(px(20.0)))
                                         .child(button_with_handler(
                                             theme,
                                             self.text("load-reference-lyrics"),
@@ -781,44 +914,13 @@ impl LyricsGeneratorApp {
                                             theme,
                                             self.text("clear-reference-lyrics"),
                                             ButtonTone::Ghost,
-                                            editable && reference_info.is_some(),
+                                            editable && reference_summary.is_some(),
                                             cx.listener(|this, _, _, cx| {
                                                 this.clear_reference_lyrics(cx)
                                             }),
                                         )),
                                 )
-                                .when_some(
-                                    reference_info,
-                                    |element, (lines, characters, preview)| {
-                                        element
-                                            .child(caption_text(
-                                                theme,
-                                                format!(
-                                                    "{} {} · {} {}",
-                                                    lines,
-                                                    self.text("reference-lyrics-loaded"),
-                                                    characters,
-                                                    self.text("chars-count")
-                                                ),
-                                            ))
-                                            .child(
-                                                div()
-                                                    .id("reference-lyrics-preview-scroll")
-                                                    .p_2()
-                                                    .rounded(px(6.0))
-                                                    .bg(theme.canvas)
-                                                    .border_1()
-                                                    .border_color(theme.border_subtle)
-                                                    .max_h(px(120.0))
-                                                    .overflow_y_scroll()
-                                                    .font_family("monospace")
-                                                    .text_size(px(theme.scaled_font_size(11.0)))
-                                                    .line_height(px(theme.scaled_font_size(15.0)))
-                                                    .text_color(theme.text_muted)
-                                                    .child(preview),
-                                            )
-                                    },
-                                ),
+                                .child(self.song_reference_lyrics_input.clone()),
                         ),
                 )
             })
@@ -862,15 +964,8 @@ fn track_metadata_preview(song: &SongQueueItem) -> Option<String> {
     }
 }
 
-fn reference_lyrics_preview(text: &str) -> (usize, usize, String) {
-    let lines = text.lines().count();
-    let characters = text.chars().count();
-    let mut preview = text.lines().take(5).collect::<Vec<_>>().join("\n");
-    if lines > 5 {
-        preview.push('\n');
-        preview.push('…');
-    }
-    (lines, characters, preview)
+fn reference_lyrics_summary(text: &str) -> (usize, usize) {
+    (text.lines().count(), text.chars().count())
 }
 
 fn format_sample_rate(sample_rate_hz: u32) -> String {

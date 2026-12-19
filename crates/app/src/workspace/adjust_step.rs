@@ -2,7 +2,7 @@ use crate::app_view::{format_duration_milliseconds, LyricsGeneratorApp};
 use crate::theme::Theme;
 use crate::ui_controls::{
     body_text, button_with_handler, caption_text, chip_with_handler, label_text, monospace_caption,
-    section_title, truncate_middle_for_width, ButtonTone,
+    section_title, status_badge, truncate_middle_for_width, ButtonTone,
 };
 use crate::workspace::{queue_status_label, song_display_name, WorkspaceStep};
 use gpui::{
@@ -240,6 +240,13 @@ impl LyricsGeneratorApp {
                     .child(caption_text(theme, self.text("timing-nudge")))
                     .child(button_with_handler(
                         theme,
+                        "-1s",
+                        ButtonTone::Ghost,
+                        editable_lyrics_available,
+                        cx.listener(|this, _, _, cx| this.shift_all_lines(-1000, cx)),
+                    ))
+                    .child(button_with_handler(
+                        theme,
                         "-0.5s",
                         ButtonTone::Ghost,
                         editable_lyrics_available,
@@ -265,7 +272,45 @@ impl LyricsGeneratorApp {
                         ButtonTone::Ghost,
                         editable_lyrics_available,
                         cx.listener(|this, _, _, cx| this.shift_all_lines(500, cx)),
+                    ))
+                    .child(button_with_handler(
+                        theme,
+                        "+1s",
+                        ButtonTone::Ghost,
+                        editable_lyrics_available,
+                        cx.listener(|this, _, _, cx| this.shift_all_lines(1000, cx)),
                     )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(112.0 * theme.font_scale.clamp(0.85, 1.25)))
+                            .child(self.custom_offset_input.clone()),
+                    )
+                    .child(button_with_handler(
+                        theme,
+                        self.text("shift-all"),
+                        ButtonTone::Secondary,
+                        editable_lyrics_available,
+                        cx.listener(|this, _, _, cx| this.apply_custom_offset_to_all_lines(cx)),
+                    ))
+                    .child(button_with_handler(
+                        theme,
+                        self.text("shift-from-selected"),
+                        ButtonTone::Secondary,
+                        editable_lyrics_available && self.selected_line_index.is_some(),
+                        cx.listener(|this, _, _, cx| {
+                            this.apply_custom_offset_from_selected_line(cx)
+                        }),
+                    ))
+                    .when(self.tap_to_sync_active, |element| {
+                        element.child(caption_text(theme, self.text("tap-to-sync-hint")))
+                    }),
             )
             .child(
                 div()
@@ -582,6 +627,28 @@ impl LyricsGeneratorApp {
             .child(div().flex_1())
             .child(button_with_handler(
                 theme,
+                self.text("tap-to-sync"),
+                if self.tap_to_sync_active {
+                    ButtonTone::Primary
+                } else {
+                    ButtonTone::Secondary
+                },
+                !lyrics.lines.is_empty(),
+                cx.listener(|this, _, _, cx| this.toggle_tap_to_sync(cx)),
+            ))
+            .when(self.tap_to_sync_active, |element| {
+                element
+                    .child(button_with_handler(
+                        theme,
+                        self.text("stamp-and-next"),
+                        ButtonTone::Primary,
+                        self.selected_line_index.is_some(),
+                        cx.listener(|this, _, _, cx| this.stamp_tap_to_sync_line(cx)),
+                    ))
+                    .child(caption_text(theme, self.text("tap-to-sync-hint")))
+            })
+            .child(button_with_handler(
+                theme,
                 self.text("auto-scroll"),
                 if self.auto_scroll_lyrics {
                     ButtonTone::Secondary
@@ -699,17 +766,31 @@ impl LyricsGeneratorApp {
                         ))
                         .child(button_with_handler(
                             theme,
-                            self.text("all-minus-500ms"),
+                            self.text("from-here-minus-500ms"),
                             ButtonTone::Ghost,
                             true,
-                            cx.listener(|this, _, _, cx| this.shift_all_lines(-500, cx)),
+                            cx.listener(|this, _, _, cx| this.shift_lines_from_selected(-500, cx)),
                         ))
                         .child(button_with_handler(
                             theme,
-                            self.text("all-plus-500ms"),
+                            self.text("from-here-minus-100ms"),
                             ButtonTone::Ghost,
                             true,
-                            cx.listener(|this, _, _, cx| this.shift_all_lines(500, cx)),
+                            cx.listener(|this, _, _, cx| this.shift_lines_from_selected(-100, cx)),
+                        ))
+                        .child(button_with_handler(
+                            theme,
+                            self.text("from-here-plus-100ms"),
+                            ButtonTone::Ghost,
+                            true,
+                            cx.listener(|this, _, _, cx| this.shift_lines_from_selected(100, cx)),
+                        ))
+                        .child(button_with_handler(
+                            theme,
+                            self.text("from-here-plus-500ms"),
+                            ButtonTone::Ghost,
+                            true,
+                            cx.listener(|this, _, _, cx| this.shift_lines_from_selected(500, cx)),
                         )),
                 )
                 .into_any_element(),
@@ -726,6 +807,7 @@ impl LyricsGeneratorApp {
         line: &SyncedLyricLine,
     ) -> AnyElement {
         let selected = self.selected_line_index == Some(line_index);
+        let armed_for_stamp = self.tap_to_sync_active && selected;
         let end = line
             .end_milliseconds
             .or_else(|| {
@@ -801,6 +883,13 @@ impl LyricsGeneratorApp {
                         line.text.clone()
                     }),
             )
+            .when(armed_for_stamp, |element| {
+                element.child(status_badge(
+                    theme,
+                    self.text("armed-for-stamp"),
+                    theme.status_warning,
+                ))
+            })
             .into_any_element()
     }
 

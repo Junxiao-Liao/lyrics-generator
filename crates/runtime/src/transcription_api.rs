@@ -1,5 +1,5 @@
 use crate::api_keys::ResolvedApiKey;
-use crate::audio_api::{StreamEvent, StreamEventHandler};
+use crate::audio_api::{StreamEvent, StreamEventHandler, TranscriptionContext};
 use crate::http::{
     endpoint_url, ensure_operation_not_cancelled, execute_async_with_retries, run_streaming_future,
     streaming_client,
@@ -19,10 +19,11 @@ pub fn transcribe_with_transcription_api<'stream>(
     profile: &ApiProviderProfile,
     api_key: Option<&ResolvedApiKey>,
     prepared_audio: &PreparedAudio,
-    generation_hints: Option<&SongGenerationHints>,
+    transcription_context: TranscriptionContext<'_>,
     cancellation: Option<&AtomicBool>,
     on_event: Option<&'stream mut StreamEventHandler<'stream>>,
 ) -> Result<SyncedLyrics> {
+    let generation_hints = transcription_context.generation_hints;
     ensure_operation_not_cancelled(cancellation)?;
     let client = streaming_client(profile.request_timeout_seconds)?;
     let endpoint = endpoint_url(&profile.base_url, "audio/transcriptions")?;
@@ -125,7 +126,7 @@ fn build_transcription_request(
         form = form.text("timestamp_granularities[]", "segment");
     }
     if let Some(hints) = options.generation_hints {
-        if let Some(language) = iso_639_1_language_hint(&hints.language_hint) {
+        if let Some(language) = hints.language_hint.iso_639_1_code() {
             form = form.text("language", language);
         }
         if let Some(prompt) = transcription_prompt_hint(hints) {
@@ -139,25 +140,21 @@ fn build_transcription_request(
     request
 }
 
-fn iso_639_1_language_hint(language_hint: &str) -> Option<String> {
-    let hint = language_hint.trim();
-    (hint.len() == 2 && hint.bytes().all(|byte| byte.is_ascii_alphabetic()))
-        .then(|| hint.to_ascii_lowercase())
-}
-
 fn transcription_prompt_hint(hints: &SongGenerationHints) -> Option<String> {
-    let language_hint = hints.language_hint.trim();
+    let language_requirement = hints.language_hint.output_requirement_instruction();
     let reference_lyrics = hints
         .reference_lyrics
         .as_deref()
         .map(str::trim)
         .filter(|lyrics| !lyrics.is_empty())
         .unwrap_or_default();
-    let prompt = match (language_hint.is_empty(), reference_lyrics.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => format!("Language guidance: {language_hint}"),
-        (true, false) => reference_lyrics.to_string(),
-        (false, false) => format!("Language guidance: {language_hint}\n{reference_lyrics}"),
+    let prompt = match (language_requirement, reference_lyrics.is_empty()) {
+        (None, true) => String::new(),
+        (None, false) => reference_lyrics.to_string(),
+        (Some(requirement), true) => format!("Output requirement: {requirement}"),
+        (Some(requirement), false) => {
+            format!("Output requirement: {requirement}\n{reference_lyrics}")
+        }
     };
     (!prompt.is_empty()).then(|| prompt.chars().take(1_000).collect())
 }

@@ -1,5 +1,7 @@
 use crate::api_keys::ResolvedApiKey;
-use crate::audio_api::{LyricRefinementRequest, StreamEventHandler};
+use crate::audio_api::{
+    LyricRefinementRequest, NoTimestampedLyrics, StreamEventHandler, TranscriptionContext,
+};
 use crate::http::{
     endpoint_url, ensure_operation_not_cancelled, execute_async_with_retries, expect_async_success,
     run_streaming_future, streaming_client,
@@ -12,8 +14,6 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use lyrics_audio::audio_preparation::PreparedAudio;
 use lyrics_core::api_provider::{ApiProviderPreset, ApiProviderProfile};
-use lyrics_core::song_metadata::SongMetadata;
-use lyrics_core::song_queue::SongGenerationHints;
 use lyrics_core::synced_lyrics::{extract_lrc_payload, parse_lrc, SyncedLyrics};
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
@@ -22,8 +22,7 @@ pub fn transcribe_with_audio_chat<'stream>(
     profile: &ApiProviderProfile,
     api_key: Option<&ResolvedApiKey>,
     prepared_audio: &PreparedAudio,
-    generation_hints: Option<&SongGenerationHints>,
-    metadata: Option<&SongMetadata>,
+    transcription_context: TranscriptionContext<'_>,
     cancellation: Option<&AtomicBool>,
     on_event: Option<&'stream mut StreamEventHandler<'stream>>,
 ) -> Result<SyncedLyrics> {
@@ -34,8 +33,10 @@ pub fn transcribe_with_audio_chat<'stream>(
         &transcription_system_prompt(),
         &transcription_user_prompt(
             prepared_audio.duration_milliseconds,
-            generation_hints,
-            metadata,
+            transcription_context.generation_hints,
+            transcription_context.metadata,
+            transcription_context.audio_activity,
+            transcription_context.chunk_window,
         ),
         cancellation,
         on_event,
@@ -256,7 +257,8 @@ fn extract_content_text(content: &Value) -> Option<String> {
 }
 
 fn parse_lrc_response(response_text: &str) -> Result<SyncedLyrics> {
-    let payload = extract_lrc_payload(response_text)
-        .context("model response did not contain timestamped LRC lines")?;
+    let Some(payload) = extract_lrc_payload(response_text) else {
+        return Err(NoTimestampedLyrics.into());
+    };
     parse_lrc(&payload).context("model response LRC could not be parsed")
 }

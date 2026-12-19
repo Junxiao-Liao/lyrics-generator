@@ -202,19 +202,100 @@ pub fn count_lyric_changes(before: &SyncedLyrics, after: &SyncedLyrics) -> Lyric
 }
 
 pub fn shift_all_timestamps(lyrics: &SyncedLyrics, offset_milliseconds: i64) -> SyncedLyrics {
-    let shift = |value: u64| -> u64 {
-        if offset_milliseconds.is_negative() {
-            value.saturating_sub(offset_milliseconds.unsigned_abs())
-        } else {
-            value.saturating_add(offset_milliseconds as u64)
-        }
-    };
+    let shift = |value: u64| -> u64 { value.saturating_add_signed(offset_milliseconds) };
     let mut shifted = lyrics.clone();
     for line in &mut shifted.lines {
         line.start_milliseconds = shift(line.start_milliseconds);
         line.end_milliseconds = line.end_milliseconds.map(shift);
     }
     shifted
+}
+
+pub fn shift_timestamps_from_index(
+    lyrics: &SyncedLyrics,
+    start_index: usize,
+    offset_milliseconds: i64,
+) -> SyncedLyrics {
+    let mut shifted = lyrics.clone();
+    if start_index >= shifted.lines.len() {
+        return shifted;
+    }
+    for line in &mut shifted.lines[start_index..] {
+        line.start_milliseconds = line
+            .start_milliseconds
+            .saturating_add_signed(offset_milliseconds);
+        line.end_milliseconds = line
+            .end_milliseconds
+            .map(|end| end.saturating_add_signed(offset_milliseconds));
+    }
+    let mut minimum_start = start_index
+        .checked_sub(1)
+        .and_then(|previous| shifted.lines.get(previous))
+        .map(|line| line.start_milliseconds.saturating_add(1))
+        .unwrap_or(0);
+    for line in &mut shifted.lines[start_index..] {
+        if line.start_milliseconds < minimum_start {
+            line.start_milliseconds = minimum_start;
+        }
+        minimum_start = line.start_milliseconds.saturating_add(1);
+    }
+    recompute_inferred_line_endings(&mut shifted.lines);
+    shifted
+}
+
+pub fn snap_timestamps_to_onsets(
+    lyrics: &SyncedLyrics,
+    onset_milliseconds: &[u64],
+    max_snap_distance_milliseconds: u64,
+) -> SyncedLyrics {
+    let mut snapped = lyrics.clone();
+    if onset_milliseconds.is_empty() {
+        return snapped;
+    }
+    for index in 0..snapped.lines.len() {
+        let current = snapped.lines[index].start_milliseconds;
+        let Some(nearest_onset) = onset_milliseconds
+            .iter()
+            .copied()
+            .min_by_key(|onset| onset.abs_diff(current))
+        else {
+            continue;
+        };
+        if nearest_onset.abs_diff(current) > max_snap_distance_milliseconds {
+            continue;
+        }
+        let earliest_allowed = index
+            .checked_sub(1)
+            .and_then(|previous| snapped.lines.get(previous))
+            .map(|line| line.start_milliseconds.saturating_add(50))
+            .unwrap_or(0);
+        let before_next_line = snapped
+            .lines
+            .get(index + 1)
+            .is_none_or(|line| nearest_onset < line.start_milliseconds);
+        if nearest_onset >= earliest_allowed && before_next_line {
+            snapped.lines[index].start_milliseconds = nearest_onset;
+        }
+    }
+    recompute_inferred_line_endings(&mut snapped.lines);
+    snapped
+}
+
+pub fn recompute_inferred_line_endings(lines: &mut [SyncedLyricLine]) {
+    let starts = lines
+        .iter()
+        .map(|line| line.start_milliseconds)
+        .collect::<Vec<_>>();
+    for (index, line) in lines.iter_mut().enumerate() {
+        if let Some(next_start) = starts.get(index + 1) {
+            line.end_milliseconds = Some(*next_start);
+        } else if line
+            .end_milliseconds
+            .is_some_and(|end| end < line.start_milliseconds)
+        {
+            line.end_milliseconds = None;
+        }
+    }
 }
 
 pub fn validate_synced_lyrics(

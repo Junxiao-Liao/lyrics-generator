@@ -3,7 +3,7 @@ use hound::{SampleFormat, WavSpec, WavWriter};
 use lyrics_core::api_provider::AudioApiProtocol;
 use rubato::audioadapter_buffers::owned::InterleavedOwned;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
-use std::io::{Seek, Write};
+use std::io::{Cursor, Seek, Write};
 use std::path::{Path, PathBuf};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
@@ -27,7 +27,7 @@ pub struct PreparedAudio {
     pub duration_milliseconds: Option<u64>,
     pub sample_rate_hz: Option<u32>,
     pub passed_through_original: bool,
-    temporary_path: Option<PathBuf>,
+    pub(crate) temporary_path: Option<PathBuf>,
 }
 
 impl Drop for PreparedAudio {
@@ -186,10 +186,23 @@ fn openai_audio_format(extension: &str) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct DecodedMonoAudio {
+    pub samples: Vec<f32>,
+    pub sample_rate_hz: u32,
+}
+
+impl DecodedMonoAudio {
+    pub fn duration_milliseconds(&self) -> u64 {
+        self.samples.len() as u64 * 1_000 / self.sample_rate_hz as u64
+    }
+}
+
 struct StreamingMonoResampler {
     resampler: Fft<f32>,
     pending_input_frames: Vec<f32>,
     input_frame_count: usize,
+    output_samples: Vec<f32>,
     written_output_frame_count: usize,
     startup_frames_still_to_skip: usize,
     expected_output_frame_count: Option<usize>,
@@ -211,45 +224,44 @@ impl StreamingMonoResampler {
             resampler,
             pending_input_frames,
             input_frame_count: 0,
+            output_samples: Vec::new(),
             written_output_frame_count: 0,
             startup_frames_still_to_skip,
             expected_output_frame_count: None,
         })
     }
 
-    fn push_frame<W: Write + Seek>(
-        &mut self,
-        sample: f32,
-        writer: &mut WavWriter<W>,
-    ) -> Result<()> {
+    fn push_frame(&mut self, sample: f32) -> Result<()> {
         self.pending_input_frames.push(sample);
         self.input_frame_count += 1;
         if self.pending_input_frames.len() == self.resampler.input_frames_next() {
             let valid_input_frames = self.pending_input_frames.len();
-            self.process_input_frames(valid_input_frames, writer)?;
+            self.process_input_frames(valid_input_frames)?;
         }
         Ok(())
     }
 
-    fn finish<W: Write + Seek>(&mut self, writer: &mut WavWriter<W>) -> Result<()> {
+    fn finish(mut self) -> Result<Vec<f32>> {
         let expected_output_frames =
             (self.resampler.resample_ratio() * self.input_frame_count as f64).ceil() as usize;
         self.expected_output_frame_count = Some(expected_output_frames);
         if !self.pending_input_frames.is_empty() {
             let valid_input_frames = self.pending_input_frames.len();
-            self.process_input_frames(valid_input_frames, writer)?;
+            self.process_input_frames(valid_input_frames)?;
         }
+        let mut flush_attempts = 0usize;
         while self.written_output_frame_count < expected_output_frames {
-            self.process_input_frames(0, writer)?;
+            flush_attempts += 1;
+            if flush_attempts > 10_000 {
+                bail!("audio resampler did not produce the expected output frames");
+            }
+            self.process_input_frames(0)?;
         }
-        Ok(())
+        self.output_samples.truncate(expected_output_frames);
+        Ok(self.output_samples)
     }
 
-    fn process_input_frames<W: Write + Seek>(
-        &mut self,
-        valid_input_frames: usize,
-        writer: &mut WavWriter<W>,
-    ) -> Result<()> {
+    fn process_input_frames(&mut self, valid_input_frames: usize) -> Result<()> {
         let required_input_frames = self.resampler.input_frames_next();
         let mut input = if valid_input_frames == 0 {
             vec![0.0; required_input_frames]
@@ -273,23 +285,22 @@ impl StreamingMonoResampler {
             .map(|expected| expected.saturating_sub(self.written_output_frame_count))
             .unwrap_or(usize::MAX);
         let writable_count = (output_samples.len() - startup_skip).min(remaining_expected);
-        for sample in output_samples
-            .iter()
-            .skip(startup_skip)
-            .take(writable_count)
-        {
-            write_pcm_sample(writer, *sample)?;
-        }
+        self.output_samples.extend(
+            output_samples
+                .iter()
+                .skip(startup_skip)
+                .take(writable_count)
+                .copied(),
+        );
         self.written_output_frame_count += writable_count;
         Ok(())
     }
 }
 
-fn decode_audio_to_mono_wav(
+pub fn decode_audio_to_mono_samples(
     source_path: &Path,
-    output_path: &Path,
     target_sample_rate: u32,
-) -> Result<()> {
+) -> Result<DecodedMonoAudio> {
     let file = std::fs::File::open(source_path)
         .with_context(|| format!("failed to open audio file {}", source_path.display()))?;
     let stream = MediaSourceStream::new(Box::new(file), Default::default());
@@ -317,17 +328,10 @@ fn decode_audio_to_mono_wav(
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .context("failed to create audio decoder")?;
-    let spec = WavSpec {
-        channels: 1,
-        sample_rate: target_sample_rate,
-        bits_per_sample: 16,
-        sample_format: SampleFormat::Int,
-    };
-    let mut writer = WavWriter::create(output_path, spec)
-        .with_context(|| format!("failed to create wav file {}", output_path.display()))?;
     let mut resampler = (sample_rate != target_sample_rate)
         .then(|| StreamingMonoResampler::new(sample_rate, target_sample_rate))
         .transpose()?;
+    let mut direct_samples = Vec::new();
     let mut decoded_frame_count = 0usize;
     loop {
         let packet = match format.next_packet() {
@@ -361,20 +365,74 @@ fn decode_audio_to_mono_wav(
             let mono_sample = sample_sum / channel_count as f32;
             decoded_frame_count += 1;
             if let Some(resampler) = &mut resampler {
-                resampler.push_frame(mono_sample, &mut writer)?;
+                resampler.push_frame(mono_sample)?;
             } else {
-                write_pcm_sample(&mut writer, mono_sample)?;
+                direct_samples.push(mono_sample);
             }
         }
     }
     if decoded_frame_count == 0 {
         bail!("audio file decoded to zero samples");
     }
-    if let Some(resampler) = &mut resampler {
-        resampler.finish(&mut writer)?;
+    let samples = if let Some(resampler) = resampler {
+        resampler.finish()?
+    } else {
+        direct_samples
+    };
+    if samples.is_empty() {
+        bail!("audio file decoded to zero output samples");
+    }
+    Ok(DecodedMonoAudio {
+        samples,
+        sample_rate_hz: target_sample_rate,
+    })
+}
+
+fn decode_audio_to_mono_wav(
+    source_path: &Path,
+    output_path: &Path,
+    target_sample_rate: u32,
+) -> Result<()> {
+    let decoded = decode_audio_to_mono_samples(source_path, target_sample_rate)?;
+    write_mono_samples_to_wav(output_path, &decoded.samples, decoded.sample_rate_hz)
+}
+
+fn write_mono_samples_to_wav(
+    output_path: &Path,
+    samples: &[f32],
+    sample_rate_hz: u32,
+) -> Result<()> {
+    let spec = mono_wav_spec(sample_rate_hz);
+    let mut writer = WavWriter::create(output_path, spec)
+        .with_context(|| format!("failed to create wav file {}", output_path.display()))?;
+    for sample in samples {
+        write_pcm_sample(&mut writer, *sample)?;
     }
     writer.finalize()?;
     Ok(())
+}
+
+pub fn encode_mono_samples_as_wav_bytes(samples: &[f32], sample_rate_hz: u32) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    {
+        let cursor = Cursor::new(&mut bytes);
+        let mut writer = WavWriter::new(cursor, mono_wav_spec(sample_rate_hz))
+            .context("failed to create in-memory wav encoder")?;
+        for sample in samples {
+            write_pcm_sample(&mut writer, *sample)?;
+        }
+        writer.finalize()?;
+    }
+    Ok(bytes)
+}
+
+fn mono_wav_spec(sample_rate_hz: u32) -> WavSpec {
+    WavSpec {
+        channels: 1,
+        sample_rate: sample_rate_hz,
+        bits_per_sample: 16,
+        sample_format: SampleFormat::Int,
+    }
 }
 
 fn write_pcm_sample<W: Write + Seek>(writer: &mut WavWriter<W>, sample: f32) -> Result<()> {

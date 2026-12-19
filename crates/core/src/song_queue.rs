@@ -1,3 +1,4 @@
+use crate::api_provider::AudioApiProtocol;
 use crate::output_file_naming::{
     output_file_name_pattern_is_valid, DEFAULT_OUTPUT_FILE_NAME_PATTERN,
 };
@@ -107,22 +108,174 @@ impl SongQueueStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LanguageScriptHint {
+    #[default]
+    AutoDetect,
+    SimplifiedChinese,
+    TraditionalChinese,
+    CantoneseSimplified,
+    CantoneseTraditional,
+    English,
+    Japanese,
+    Korean,
+    Spanish,
+    French,
+    German,
+    Italian,
+    Portuguese,
+    Russian,
+    Thai,
+    Vietnamese,
+    Indonesian,
+}
+
+impl LanguageScriptHint {
+    pub const ALL: &'static [Self] = &[
+        Self::AutoDetect,
+        Self::SimplifiedChinese,
+        Self::TraditionalChinese,
+        Self::CantoneseSimplified,
+        Self::CantoneseTraditional,
+        Self::English,
+        Self::Japanese,
+        Self::Korean,
+        Self::Spanish,
+        Self::French,
+        Self::German,
+        Self::Italian,
+        Self::Portuguese,
+        Self::Russian,
+        Self::Thai,
+        Self::Vietnamese,
+        Self::Indonesian,
+    ];
+
+    pub fn is_explicit(self) -> bool {
+        !matches!(self, Self::AutoDetect)
+    }
+
+    pub fn localization_key(self) -> &'static str {
+        match self {
+            Self::AutoDetect => "language-preset-auto",
+            Self::SimplifiedChinese => "language-preset-zh-hans",
+            Self::TraditionalChinese => "language-preset-zh-hant",
+            Self::CantoneseSimplified => "language-preset-yue-hans",
+            Self::CantoneseTraditional => "language-preset-yue-hant",
+            Self::English => "language-preset-en",
+            Self::Japanese => "language-preset-ja",
+            Self::Korean => "language-preset-ko",
+            Self::Spanish => "language-preset-es",
+            Self::French => "language-preset-fr",
+            Self::German => "language-preset-de",
+            Self::Italian => "language-preset-it",
+            Self::Portuguese => "language-preset-pt",
+            Self::Russian => "language-preset-ru",
+            Self::Thai => "language-preset-th",
+            Self::Vietnamese => "language-preset-vi",
+            Self::Indonesian => "language-preset-id",
+        }
+    }
+
+    pub fn iso_639_1_code(self) -> Option<&'static str> {
+        match self {
+            Self::AutoDetect => None,
+            Self::SimplifiedChinese
+            | Self::TraditionalChinese
+            | Self::CantoneseSimplified
+            | Self::CantoneseTraditional => Some("zh"),
+            Self::English => Some("en"),
+            Self::Japanese => Some("ja"),
+            Self::Korean => Some("ko"),
+            Self::Spanish => Some("es"),
+            Self::French => Some("fr"),
+            Self::German => Some("de"),
+            Self::Italian => Some("it"),
+            Self::Portuguese => Some("pt"),
+            Self::Russian => Some("ru"),
+            Self::Thai => Some("th"),
+            Self::Vietnamese => Some("vi"),
+            Self::Indonesian => Some("id"),
+        }
+    }
+
+    pub fn output_requirement_instruction(self) -> Option<&'static str> {
+        match self {
+            Self::AutoDetect => None,
+            Self::SimplifiedChinese => Some("Write all Chinese lyrics strictly in Simplified Chinese characters (zh-Hans, 简体中文). Do not output Traditional Chinese characters."),
+            Self::TraditionalChinese => Some("Write all Chinese lyrics strictly in Traditional Chinese characters (zh-Hant, 繁體中文). Do not output Simplified Chinese characters."),
+            Self::CantoneseSimplified => Some("Transcribe Cantonese vocals in natural Cantonese wording using Simplified Chinese characters (zh-Hans, 简体中文). Do not output Traditional Chinese characters."),
+            Self::CantoneseTraditional => Some("Transcribe Cantonese vocals in natural Cantonese wording using Traditional Chinese characters (zh-Hant, 繁體中文). Do not output Simplified Chinese characters."),
+            Self::English => Some("Write all English lyrics in English using the Latin script. Do not translate English vocals into another language."),
+            Self::Japanese => Some("Write all Japanese lyrics in natural Japanese using the appropriate native mixture of kanji, hiragana, and katakana. Do not translate Japanese vocals into another language."),
+            Self::Korean => Some("Write all Korean lyrics in natural Korean using Hangul. Do not translate Korean vocals into another language."),
+            Self::Spanish => Some("Write all Spanish lyrics in Spanish using the Latin script. Do not translate Spanish vocals into another language."),
+            Self::French => Some("Write all French lyrics in French using the Latin script. Do not translate French vocals into another language."),
+            Self::German => Some("Write all German lyrics in German using the Latin script. Do not translate German vocals into another language."),
+            Self::Italian => Some("Write all Italian lyrics in Italian using the Latin script. Do not translate Italian vocals into another language."),
+            Self::Portuguese => Some("Write all Portuguese lyrics in Portuguese using the Latin script. Do not translate Portuguese vocals into another language."),
+            Self::Russian => Some("Write all Russian lyrics in Russian using the Cyrillic script. Do not translate Russian vocals into another language."),
+            Self::Thai => Some("Write all Thai lyrics in Thai using the Thai script. Do not translate Thai vocals into another language."),
+            Self::Vietnamese => Some("Write all Vietnamese lyrics in Vietnamese using the Vietnamese Latin script. Do not translate Vietnamese vocals into another language."),
+            Self::Indonesian => Some("Write all Indonesian lyrics in Indonesian using the Latin script. Do not translate Indonesian vocals into another language."),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TimestampAlignmentMode {
+    #[default]
+    Auto,
+    SinglePass,
+    ChunkedWindows,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioActivityRegion {
+    pub start_milliseconds: u64,
+    pub end_milliseconds: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioActivityProfile {
+    pub duration_milliseconds: u64,
+    pub active_regions: Vec<AudioActivityRegion>,
+    pub onset_milliseconds: Vec<u64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SongGenerationHints {
-    pub language_hint: String,
+    pub language_hint: LanguageScriptHint,
     pub include_track_metadata: bool,
     pub reference_lyrics: Option<String>,
+    pub timestamp_alignment_mode: TimestampAlignmentMode,
+    pub snap_timestamps_to_onsets: bool,
 }
 
 impl SongGenerationHints {
     pub fn has_any_hint(&self) -> bool {
-        !self.language_hint.trim().is_empty()
+        self.language_hint.is_explicit()
             || self.include_track_metadata
             || self
                 .reference_lyrics
                 .as_deref()
                 .is_some_and(|text| !text.trim().is_empty())
+    }
+}
+
+pub fn resolve_use_chunked_windows(
+    mode: TimestampAlignmentMode,
+    protocol: AudioApiProtocol,
+    duration_milliseconds: u64,
+) -> bool {
+    if matches!(protocol, AudioApiProtocol::OpenAiCompatibleTranscription) {
+        return false;
+    }
+    match mode {
+        TimestampAlignmentMode::SinglePass => false,
+        TimestampAlignmentMode::ChunkedWindows => duration_milliseconds > 60_000,
+        TimestampAlignmentMode::Auto => duration_milliseconds > 90_000,
     }
 }
 
@@ -133,6 +286,8 @@ pub struct GenerationDiagnostics {
     pub prepared_sample_rate_hz: Option<u32>,
     pub passed_through_original: bool,
     pub finish_reason: Option<String>,
+    pub completed_chunks: Option<usize>,
+    pub total_chunks: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
