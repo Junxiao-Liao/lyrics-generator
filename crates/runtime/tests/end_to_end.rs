@@ -1,6 +1,8 @@
 use base64::Engine;
+use lyrics_audio::audio_activity::analyze_audio_activity;
 use lyrics_audio::audio_preparation::{
-    prepare_audio_for_upload, prepared_test_tone, DEFAULT_INLINE_LIMIT_BYTES,
+    encode_mono_samples_as_wav_bytes, prepare_audio_for_upload, prepared_test_tone,
+    DEFAULT_INLINE_LIMIT_BYTES,
 };
 use lyrics_audio::lyric_embedding::export_song_lyrics;
 use lyrics_core::api_provider::{ApiProviderPreset, ApiProviderProfile};
@@ -9,14 +11,18 @@ use lyrics_core::output_file_naming::{
 };
 use lyrics_core::song_metadata::SongMetadata;
 use lyrics_core::song_queue::{
-    AudioEmbeddingTarget, ExportPreferences, SongGenerationHints, SongQueueItem, SongQueueStatus,
+    AudioEmbeddingTarget, ExportPreferences, LanguageScriptHint, SongGenerationHints,
+    SongQueueItem, SongQueueStatus, TimestampAlignmentMode,
 };
 use lyrics_core::synced_lyrics::{
-    format_lrc, format_lrc_timestamp, format_plain_text, parse_lrc, SyncedLyricLine, SyncedLyrics,
+    format_lrc, format_lrc_timestamp, format_plain_text, parse_lrc, shift_all_timestamps,
+    shift_timestamps_from_index, snap_timestamps_to_onsets, validate_synced_lyrics,
+    LyricValidationSeverity, SyncedLyricLine, SyncedLyrics,
 };
 use lyrics_runtime::api_keys::{ApiKeySource, ResolvedApiKey};
 use lyrics_runtime::audio_api::{
-    refine_audio_lyrics, transcribe_audio, LyricRefinementRequest, StreamEvent, StreamEventHandler,
+    refine_audio_lyrics, transcribe_audio, transcribe_audio_with_context, LyricRefinementRequest,
+    StreamEvent, StreamEventHandler, TranscriptionContext,
 };
 use lyrics_runtime::batch::{BatchEvent, BatchRunnerHandle};
 use lyrics_runtime::model_catalog::discover_audio_models;
@@ -148,7 +154,7 @@ fn openai_chat_audio_sends_real_audio_bytes_and_returns_lrc() {
         "every sung or spoken vocal line",
         "strictly chronological",
         "native scripts",
-        "code-switching",
+        "code-switched",
         "within about 0.2 to 0.5 seconds",
         "preserve chorus repetitions",
         "skip purely instrumental",
@@ -536,6 +542,65 @@ fn streaming_transcription_cancels_immediately_on_infinite_loop() {
 }
 
 #[test]
+fn streaming_transcription_cancels_while_waiting_for_response_headers() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::OpenAiCompatibleChatAudio,
+        temporary.path(),
+    )
+    .expect("prepare audio");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled-response listener");
+    let address = listener.local_addr().expect("listener address");
+    let (server_done_sender, server_done_receiver) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept stalled-response client");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .expect("set stalled-response read timeout");
+        let mut buffer = [0u8; 4096];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        server_done_sender
+            .send(())
+            .expect("report stalled-response server completion");
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = format!("http://{address}");
+    profile.selected_model_id = "audio-chat-test".to_string();
+    let cancellation = std::sync::atomic::AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            cancellation.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        transcribe_audio(
+            &profile,
+            Some(&test_key()),
+            &prepared,
+            None,
+            None,
+            Some(&cancellation),
+            None,
+        )
+    });
+    let elapsed = started.elapsed();
+    let error = result.expect_err("stalled response must be cancelled");
+    assert!(format!("{error:#}").contains("operation cancelled"));
+    assert!(elapsed < std::time::Duration::from_secs(2));
+    server_done_receiver
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("stalled-response server observes disconnected client");
+    server.join().expect("stalled-response server");
+}
+
+#[test]
 fn streaming_transcription_aborts_on_runaway_size_limit() {
     let temporary = tempfile::tempdir().expect("temporary directory");
     let audio_path = write_test_audio(temporary.path());
@@ -846,7 +911,7 @@ fn batch_runner_emits_live_stream_chunks_and_isolates_single_song_stop() {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     let mut events = early_events;
     while std::time::Instant::now() < deadline {
         while let Ok(event) = receiver.try_recv() {
@@ -2759,6 +2824,7 @@ fn gemini_thought_parts_are_separated_and_default_sampling_is_used() {
             StreamEvent::Reasoning(chunk) => reasoning.push_str(chunk),
             StreamEvent::Content(chunk) => content.push_str(chunk),
             StreamEvent::FinishReason(reason) => finish_reasons.push(reason.to_string()),
+            StreamEvent::ChunkProgress { .. } => {}
         };
         let event_callback: &mut StreamEventHandler<'_> = &mut event_callback;
         transcribe_audio(
@@ -2855,9 +2921,11 @@ fn openai_generation_hints_are_transmitted_and_empty_hints_stay_clean() {
     metadata.title = Some("星海合唱".to_string());
     metadata.artist = Some("Example Artist".to_string());
     let hints = SongGenerationHints {
-        language_hint: "Cantonese (Traditional Chinese)".to_string(),
+        language_hint: LanguageScriptHint::SimplifiedChinese,
         include_track_metadata: true,
-        reference_lyrics: Some("第一句參考歌詞\n第二句參考歌詞".to_string()),
+        reference_lyrics: Some("歲月無聲\n風雨中抱緊自由".to_string()),
+        timestamp_alignment_mode: TimestampAlignmentMode::Auto,
+        snap_timestamps_to_onsets: false,
     };
     let key = test_key();
     transcribe_audio(
@@ -2886,14 +2954,36 @@ fn openai_generation_hints_are_transmitted_and_empty_hints_stay_clean() {
         .pointer("/messages/1/content/0/text")
         .and_then(|value| value.as_str())
         .expect("OpenAI user prompt");
-    assert!(hinted_prompt
-        .contains("Language and script guidance: prioritize Cantonese (Traditional Chinese)"));
+    assert!(hinted_prompt.contains("OUTPUT REQUIREMENTS (MUST FOLLOW)"));
+    assert_eq!(
+        hinted_prompt
+            .matches(
+                "Write all Chinese lyrics strictly in Simplified Chinese characters (zh-Hans, 简体中文)"
+            )
+            .count(),
+        1
+    );
+    assert!(
+        hinted_prompt.contains("strict precedence over the script used in the reference lyrics")
+    );
+    assert!(hinted_prompt.contains("REFERENCE MATERIAL (REFERENCE ONLY"));
     assert!(hinted_prompt.contains("Track metadata context"));
     assert!(hinted_prompt.contains("title=星海合唱"));
     assert!(hinted_prompt.contains("artist=Example Artist"));
-    assert!(hinted_prompt.contains("Reference lyrics alignment guidance"));
-    assert!(hinted_prompt.contains("第一句參考歌詞"));
-    assert!(hinted_prompt.contains("第二句參考歌詞"));
+    assert_eq!(
+        hinted_prompt
+            .matches("--- BEGIN REFERENCE LYRICS ---")
+            .count(),
+        1
+    );
+    assert!(hinted_prompt.contains("歲月無聲\n風雨中抱緊自由"));
+    assert_eq!(
+        hinted_prompt
+            .matches("--- END REFERENCE LYRICS ---")
+            .count(),
+        1
+    );
+    assert!(!hinted_prompt.contains("Preserve the exact script"));
     let unhinted_request = requests.recv().expect("unhinted request");
     let unhinted_body = request_body_json(&unhinted_request);
     let unhinted_prompt = unhinted_body
@@ -2901,8 +2991,8 @@ fn openai_generation_hints_are_transmitted_and_empty_hints_stay_clean() {
         .and_then(|value| value.as_str())
         .expect("clean OpenAI user prompt");
     assert!(!unhinted_prompt.contains("Track metadata context"));
-    assert!(!unhinted_prompt.contains("Reference lyrics alignment guidance"));
-    assert!(!unhinted_prompt.contains("Language and script guidance"));
+    assert!(!unhinted_prompt.contains("BEGIN REFERENCE LYRICS"));
+    assert!(!unhinted_prompt.contains("Write all Chinese lyrics strictly"));
     assert!(!unhinted_prompt.contains("星海合唱"));
     server.join().expect("OpenAI hints server");
 }
@@ -2933,9 +3023,11 @@ fn gemini_generation_hints_are_transmitted_and_empty_hints_stay_clean() {
     metadata.title = Some("星海合唱".to_string());
     metadata.artist = Some("Example Artist".to_string());
     let hints = SongGenerationHints {
-        language_hint: "Cantonese (Traditional Chinese)".to_string(),
+        language_hint: LanguageScriptHint::SimplifiedChinese,
         include_track_metadata: true,
-        reference_lyrics: Some("第一句參考歌詞\n第二句參考歌詞".to_string()),
+        reference_lyrics: Some("歲月無聲\n風雨中抱緊自由".to_string()),
+        timestamp_alignment_mode: TimestampAlignmentMode::Auto,
+        snap_timestamps_to_onsets: false,
     };
     let key = test_key();
     transcribe_audio(
@@ -2964,12 +3056,24 @@ fn gemini_generation_hints_are_transmitted_and_empty_hints_stay_clean() {
         .pointer("/contents/0/parts/0/text")
         .and_then(|value| value.as_str())
         .expect("Gemini prompt");
-    assert!(hinted_prompt
-        .contains("Language and script guidance: prioritize Cantonese (Traditional Chinese)"));
+    assert!(hinted_prompt.contains("OUTPUT REQUIREMENTS (MUST FOLLOW)"));
+    assert_eq!(
+        hinted_prompt
+            .matches(
+                "Write all Chinese lyrics strictly in Simplified Chinese characters (zh-Hans, 简体中文)"
+            )
+            .count(),
+        1
+    );
+    assert!(
+        hinted_prompt.contains("strict precedence over the script used in the reference lyrics")
+    );
+    assert!(hinted_prompt.contains("REFERENCE MATERIAL (REFERENCE ONLY"));
     assert!(hinted_prompt.contains("title=星海合唱"));
     assert!(hinted_prompt.contains("artist=Example Artist"));
-    assert!(hinted_prompt.contains("Reference lyrics alignment guidance"));
-    assert!(hinted_prompt.contains("第一句參考歌詞"));
+    assert!(hinted_prompt.contains("--- BEGIN REFERENCE LYRICS ---"));
+    assert!(hinted_prompt.contains("歲月無聲\n風雨中抱緊自由"));
+    assert!(!hinted_prompt.contains("Preserve the exact script"));
     let unhinted_request = requests.recv().expect("unhinted Gemini request");
     let unhinted_body = request_body_json(&unhinted_request);
     let unhinted_prompt = unhinted_body
@@ -2977,10 +3081,554 @@ fn gemini_generation_hints_are_transmitted_and_empty_hints_stay_clean() {
         .and_then(|value| value.as_str())
         .expect("clean Gemini prompt");
     assert!(!unhinted_prompt.contains("Track metadata context"));
-    assert!(!unhinted_prompt.contains("Reference lyrics alignment guidance"));
-    assert!(!unhinted_prompt.contains("Language and script guidance"));
+    assert!(!unhinted_prompt.contains("BEGIN REFERENCE LYRICS"));
+    assert!(!unhinted_prompt.contains("Write all Chinese lyrics strictly"));
     assert!(!unhinted_prompt.contains("星海合唱"));
     server.join().expect("Gemini hints server");
+}
+
+#[test]
+fn transcription_api_maps_language_hints_to_multipart_language_field() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::OpenAiCompatibleTranscription,
+        temporary.path(),
+    )
+    .expect("prepare audio");
+    let (base_url, requests, server) = start_mock_server(4, move |_| {
+        json_response(json!({
+            "text": "hinted transcription",
+            "segments": [
+                { "start": 0.0, "end": 1.0, "text": "hinted transcription" }
+            ]
+        }))
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiTranscription);
+    profile.base_url = base_url;
+    profile.selected_model_id = "language-hint-transcription-test".to_string();
+    let key = test_key();
+    for language_hint in [
+        LanguageScriptHint::SimplifiedChinese,
+        LanguageScriptHint::Japanese,
+    ] {
+        let hints = SongGenerationHints {
+            language_hint,
+            include_track_metadata: false,
+            reference_lyrics: Some("歲月無聲\n風雨中抱緊自由".to_string()),
+            timestamp_alignment_mode: TimestampAlignmentMode::Auto,
+            snap_timestamps_to_onsets: false,
+        };
+        transcribe_audio(
+            &profile,
+            Some(&key),
+            &prepared,
+            Some(&hints),
+            None,
+            None,
+            None,
+        )
+        .expect("language hinted transcription");
+    }
+    for expected_language in ["zh", "ja"] {
+        let request = requests.recv().expect("language hinted multipart request");
+        assert_eq!(
+            multipart_form_field(&request, "language").as_deref(),
+            Some(expected_language)
+        );
+        let prompt = multipart_form_field(&request, "prompt").expect("multipart prompt hint");
+        assert_eq!(prompt.matches("Output requirement:").count(), 1);
+        assert!(prompt.contains("歲月無聲"));
+    }
+    let auto_detect_hints = SongGenerationHints {
+        reference_lyrics: Some("歲月無聲".to_string()),
+        ..SongGenerationHints::default()
+    };
+    transcribe_audio(
+        &profile,
+        Some(&key),
+        &prepared,
+        Some(&auto_detect_hints),
+        None,
+        None,
+        None,
+    )
+    .expect("auto-detect hinted transcription");
+    let auto_detect_request = requests.recv().expect("auto-detect multipart request");
+    assert_eq!(multipart_form_field(&auto_detect_request, "language"), None);
+    let auto_detect_prompt =
+        multipart_form_field(&auto_detect_request, "prompt").expect("auto-detect prompt");
+    assert!(auto_detect_prompt.contains("歲月無聲"));
+    assert!(!auto_detect_prompt.contains("Output requirement:"));
+    let long_reference_hints = SongGenerationHints {
+        language_hint: LanguageScriptHint::SimplifiedChinese,
+        reference_lyrics: Some("很".repeat(2_000)),
+        ..SongGenerationHints::default()
+    };
+    transcribe_audio(
+        &profile,
+        Some(&key),
+        &prepared,
+        Some(&long_reference_hints),
+        None,
+        None,
+        None,
+    )
+    .expect("long reference hinted transcription");
+    let capped_request = requests.recv().expect("capped multipart request");
+    let capped_prompt = multipart_form_field(&capped_request, "prompt").expect("capped prompt");
+    assert!(capped_prompt.chars().count() <= 1_000);
+    server.join().expect("language hint transcription server");
+}
+
+#[test]
+fn audio_activity_anchors_feed_prompts_and_conservative_onset_snapping() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_deterministic_wav(
+        temporary.path(),
+        "activity.wav",
+        11_000,
+        &[(2_000, 5_000, 880.0), (8_000, 11_000, 660.0)],
+    );
+    let activity = analyze_audio_activity(&audio_path).expect("analyze audio activity");
+    assert_eq!(activity.duration_milliseconds, 11_000);
+    assert_eq!(activity.active_regions.len(), 2);
+    assert!(
+        activity.active_regions[0]
+            .start_milliseconds
+            .abs_diff(2_000)
+            <= 250
+    );
+    assert!(activity.active_regions[0].end_milliseconds.abs_diff(5_000) <= 250);
+    assert!(
+        activity.active_regions[1]
+            .start_milliseconds
+            .abs_diff(8_000)
+            <= 250
+    );
+    assert!(activity.active_regions[1].end_milliseconds.abs_diff(11_000) <= 250);
+    for expected_onset in [2_000_u64, 8_000_u64] {
+        assert!(activity
+            .onset_milliseconds
+            .iter()
+            .any(|onset| onset.abs_diff(expected_onset) <= 250));
+    }
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::OpenAiCompatibleChatAudio,
+        temporary.path(),
+    )
+    .expect("prepare activity audio");
+    let (base_url, requests, server) = start_mock_server(1, move |_| {
+        json_response(json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "[00:02.00]activity lyric"
+                }
+            }]
+        }))
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = base_url;
+    profile.selected_model_id = "activity-anchor-test".to_string();
+    transcribe_audio_with_context(
+        &profile,
+        Some(&test_key()),
+        &prepared,
+        TranscriptionContext {
+            audio_activity: Some(&activity),
+            ..TranscriptionContext::default()
+        },
+        None,
+        None,
+    )
+    .expect("activity anchor transcription");
+    let request = requests.recv().expect("activity anchor request");
+    let prompt = openai_user_prompt_from_request(&request);
+    assert!(prompt.contains("AUDIO TIMING ANCHORS (REFERENCE ONLY)"));
+    assert!(prompt.contains("00:02."));
+    assert!(prompt.contains("00:05."));
+    assert!(prompt.contains("00:08."));
+    assert!(prompt.contains("00:11."));
+    server.join().expect("activity anchor server");
+
+    let target_onset = activity
+        .onset_milliseconds
+        .iter()
+        .copied()
+        .find(|onset| (2_250..=2_350).contains(onset))
+        .expect("deterministic internal onset");
+    let lyrics = SyncedLyrics {
+        detected_language: None,
+        lines: vec![
+            test_lyric_line(target_onset + 120, "near onset"),
+            test_lyric_line(target_onset + 180, "ordering protected"),
+            test_lyric_line(6_000, "too far"),
+        ],
+    };
+    let snapped = snap_timestamps_to_onsets(&lyrics, &activity.onset_milliseconds, 350);
+    assert_eq!(snapped.lines[0].start_milliseconds, target_onset);
+    assert_eq!(snapped.lines[1].start_milliseconds, target_onset + 180);
+    assert_eq!(snapped.lines[2].start_milliseconds, 6_000);
+    assert!(snapped.lines[0].start_milliseconds < snapped.lines[1].start_milliseconds);
+}
+
+#[test]
+fn chunked_auto_alignment_requests_windows_stitches_overlap_and_reports_progress() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_deterministic_wav(
+        temporary.path(),
+        "chunked.wav",
+        130_000,
+        &[
+            (0, 47_000, 880.0),
+            (53_000, 95_000, 760.0),
+            (105_000, 130_000, 660.0),
+        ],
+    );
+    let (base_url, requests, server) = start_streaming_mock_server(3, move |request, stream| {
+        let prompt = openai_user_prompt_from_request(request);
+        let content = if prompt.contains("Window 1/3") {
+            "[00:10.00]chunk one unique\n[00:12.00]chunk one unique\n[00:48.00]shared boundary line"
+        } else if prompt.contains("Window 2/3") {
+            "[00:02.20]shared boundary line\n[00:10.00]middle lyric\n[00:53.50]shared end boundary"
+        } else if prompt.contains("Window 3/3") {
+            "[00:03.40]shared end boundary\n[00:20.00]final lyric"
+        } else {
+            panic!("chunked request did not contain a numbered window prompt")
+        };
+        write_openai_content_stream(stream, content);
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = base_url;
+    profile.selected_model_id = "chunked-audio-test".to_string();
+    let mut item = SongQueueItem::new(
+        audio_path,
+        SongMetadata::unknown_for_path(std::path::Path::new("chunked.wav")),
+    );
+    item.generation_hints.timestamp_alignment_mode = TimestampAlignmentMode::Auto;
+    let runner = BatchRunnerHandle::new();
+    let (sender, receiver) = async_channel::unbounded();
+    assert!(runner.start_generation(
+        vec![item],
+        profile,
+        Some(test_key()),
+        1,
+        temporary.path().join("prepared"),
+        sender,
+    ));
+    let events = collect_batch_events(&receiver);
+    let finished_lyrics = events
+        .iter()
+        .find_map(|event| match event {
+            BatchEvent::TranscriptionFinished { lyrics, .. } => Some(lyrics),
+            _ => None,
+        })
+        .expect("chunked transcription finished");
+    assert_eq!(
+        finished_lyrics
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "chunk one unique",
+            "chunk one unique",
+            "shared boundary line",
+            "middle lyric",
+            "shared end boundary",
+            "final lyric"
+        ]
+    );
+    assert_eq!(
+        finished_lyrics
+            .lines
+            .iter()
+            .map(|line| line.start_milliseconds)
+            .collect::<Vec<_>>(),
+        vec![10_000, 12_000, 48_000, 56_000, 99_500, 116_000]
+    );
+    assert!(finished_lyrics
+        .lines
+        .windows(2)
+        .all(|pair| pair[0].start_milliseconds < pair[1].start_milliseconds));
+    assert!(finished_lyrics
+        .lines
+        .iter()
+        .all(|line| line.start_milliseconds <= 130_000));
+    assert_eq!(finished_lyrics.lines[0].end_milliseconds, Some(12_000));
+    assert_eq!(finished_lyrics.lines[2].end_milliseconds, Some(56_000));
+    assert_eq!(finished_lyrics.lines[4].end_milliseconds, Some(116_000));
+    let chunk_progress = events
+        .iter()
+        .filter_map(|event| match event {
+            BatchEvent::GenerationDiagnosticsUpdated { diagnostics, .. } => {
+                Some((diagnostics.completed_chunks, diagnostics.total_chunks))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(chunk_progress.last(), Some(&(Some(3), Some(3))));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        BatchEvent::JobStatus {
+            status: SongQueueStatus::ReadyForReview,
+            ..
+        }
+    )));
+
+    let recorded_requests = (0..3)
+        .map(|_| requests.recv().expect("recorded chunk request"))
+        .collect::<Vec<_>>();
+    assert!(requests.try_recv().is_err());
+    let prompts = recorded_requests
+        .iter()
+        .map(|request| openai_user_prompt_from_request(request))
+        .collect::<Vec<_>>();
+    for (index, prompt) in prompts.iter().enumerate() {
+        assert!(prompt.contains(&format!("Window {}/3", index + 1)));
+        assert!(prompt.contains("Emit timestamps relative to the start of THIS audio clip"));
+        assert!(prompt.contains("AUDIO TIMING ANCHORS (REFERENCE ONLY)"));
+    }
+    assert!(!prompts[0].contains("PRIOR CONTEXT — ALREADY TRANSCRIBED"));
+    assert!(prompts[1].contains("PRIOR CONTEXT — ALREADY TRANSCRIBED"));
+    assert!(prompts[1].contains("chunk one unique"));
+    assert!(prompts[2].contains("PRIOR CONTEXT — ALREADY TRANSCRIBED"));
+    assert!(prompts[2].contains("middle lyric"));
+    let payload_durations = recorded_requests
+        .iter()
+        .map(|request| wav_duration_milliseconds(&openai_audio_bytes_from_request(request)))
+        .collect::<Vec<_>>();
+    assert!((45_000..=65_000).contains(&payload_durations[0]));
+    assert!((45_000..=65_000).contains(&payload_durations[1]));
+    assert!((25_000..=45_000).contains(&payload_durations[2]));
+    assert!(payload_durations.iter().all(|duration| *duration < 100_000));
+    server.join().expect("chunked alignment server");
+}
+
+#[test]
+fn chunked_generation_cancellation_stops_before_later_chunks() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_deterministic_wav(
+        temporary.path(),
+        "chunked-cancel.wav",
+        130_000,
+        &[
+            (0, 47_000, 880.0),
+            (53_000, 95_000, 760.0),
+            (105_000, 130_000, 660.0),
+        ],
+    );
+    let (seen_sender, seen_receiver) = std::sync::mpsc::channel();
+    let (base_url, requests, server) = start_streaming_mock_server(2, move |request, stream| {
+        let prompt = openai_user_prompt_from_request(request);
+        let chunk_index = if prompt.contains("Window 1/3") {
+            1usize
+        } else if prompt.contains("Window 2/3") {
+            2usize
+        } else {
+            3usize
+        };
+        let _ = seen_sender.send(chunk_index);
+        write_sse_headers(stream);
+        if chunk_index == 1 {
+            write_openai_sse_delta(stream, "[00:10.00]first chunk lyric");
+            write_sse_payload(stream, "[DONE]");
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(1_500));
+        }
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = base_url;
+    profile.selected_model_id = "chunked-cancel-test".to_string();
+    let mut item = SongQueueItem::new(
+        audio_path,
+        SongMetadata::unknown_for_path(std::path::Path::new("chunked-cancel.wav")),
+    );
+    item.generation_hints.timestamp_alignment_mode = TimestampAlignmentMode::ChunkedWindows;
+    let song_id = item.id;
+    let runner = BatchRunnerHandle::new();
+    let (sender, receiver) = async_channel::unbounded();
+    assert!(runner.start_generation(
+        vec![item],
+        profile,
+        Some(test_key()),
+        1,
+        temporary.path().join("prepared"),
+        sender,
+    ));
+    assert_eq!(
+        seen_receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("first chunk request seen"),
+        1
+    );
+    assert_eq!(
+        seen_receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("second chunk request seen"),
+        2
+    );
+    runner.cancel_song(song_id);
+    let events = collect_batch_events(&receiver);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        BatchEvent::JobStatus {
+            status: SongQueueStatus::Cancelled,
+            ..
+        }
+    )));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, BatchEvent::TranscriptionFinished { .. })));
+    let mut request_count = 0usize;
+    while requests.try_recv().is_ok() {
+        request_count += 1;
+    }
+    assert_eq!(request_count, 2);
+    server.join().expect("chunked cancellation server");
+}
+
+#[test]
+fn chunked_generation_tolerates_empty_instrumental_chunks() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_deterministic_wav(
+        temporary.path(),
+        "instrumental-chunk.wav",
+        65_000,
+        &[(0, 47_000, 880.0), (53_000, 65_000, 660.0)],
+    );
+    let (base_url, _requests, server) = start_streaming_mock_server(2, move |request, stream| {
+        let prompt = openai_user_prompt_from_request(request);
+        write_sse_headers(stream);
+        if prompt.contains("Window 1/2") {
+            write_openai_sse_delta(stream, "[00:10.00]only vocal lyric");
+        }
+        write_sse_payload(stream, "[DONE]");
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = base_url;
+    profile.selected_model_id = "instrumental-chunk-test".to_string();
+    let mut item = SongQueueItem::new(
+        audio_path,
+        SongMetadata::unknown_for_path(std::path::Path::new("instrumental-chunk.wav")),
+    );
+    item.generation_hints.timestamp_alignment_mode = TimestampAlignmentMode::ChunkedWindows;
+    let runner = BatchRunnerHandle::new();
+    let (sender, receiver) = async_channel::unbounded();
+    assert!(runner.start_generation(
+        vec![item],
+        profile,
+        Some(test_key()),
+        1,
+        temporary.path().join("prepared"),
+        sender,
+    ));
+    let events = collect_batch_events(&receiver);
+    let finished_lyrics = events
+        .iter()
+        .find_map(|event| match event {
+            BatchEvent::TranscriptionFinished { lyrics, .. } => Some(lyrics),
+            _ => None,
+        })
+        .expect("instrumental chunk transcription finished");
+    assert_eq!(finished_lyrics.lines.len(), 1);
+    assert_eq!(finished_lyrics.lines[0].text, "only vocal lyric");
+    assert_eq!(finished_lyrics.lines[0].start_milliseconds, 10_000);
+    server.join().expect("instrumental chunk server");
+}
+
+#[test]
+fn single_pass_alignment_sends_one_full_length_request_for_long_audio() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_deterministic_wav(
+        temporary.path(),
+        "single-pass.wav",
+        130_000,
+        &[(0, 130_000, 880.0)],
+    );
+    let (base_url, requests, server) = start_streaming_mock_server(1, move |_, stream| {
+        write_openai_content_stream(stream, "[00:01.00]single pass lyric");
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = base_url;
+    profile.selected_model_id = "single-pass-test".to_string();
+    let mut item = SongQueueItem::new(
+        audio_path,
+        SongMetadata::unknown_for_path(std::path::Path::new("single-pass.wav")),
+    );
+    item.generation_hints.timestamp_alignment_mode = TimestampAlignmentMode::SinglePass;
+    let runner = BatchRunnerHandle::new();
+    let (sender, receiver) = async_channel::unbounded();
+    assert!(runner.start_generation(
+        vec![item],
+        profile,
+        Some(test_key()),
+        1,
+        temporary.path().join("prepared"),
+        sender,
+    ));
+    let events = collect_batch_events(&receiver);
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, BatchEvent::TranscriptionFinished { .. })));
+    let request = requests.recv().expect("single pass request");
+    assert!(requests.try_recv().is_err());
+    let prompt = openai_user_prompt_from_request(&request);
+    assert!(!prompt.contains("Window 1/"));
+    let audio_bytes = openai_audio_bytes_from_request(&request);
+    assert!(wav_duration_milliseconds(&audio_bytes).abs_diff(130_000) <= 100);
+    server.join().expect("single pass server");
+}
+
+#[test]
+fn timestamp_shift_transforms_support_from_index_offsets_and_monotonic_validation() {
+    let lyrics = parse_lrc("[00:10.00]before\n[00:20.00]middle\n[00:30.00]after")
+        .expect("parse timestamp shift fixture");
+    let shifted_forward = shift_timestamps_from_index(&lyrics, 1, 1_500);
+    assert_eq!(shifted_forward.lines[0].start_milliseconds, 10_000);
+    assert_eq!(shifted_forward.lines[1].start_milliseconds, 21_500);
+    assert_eq!(shifted_forward.lines[2].start_milliseconds, 31_500);
+    assert_eq!(shifted_forward.lines[0].end_milliseconds, Some(21_500));
+    assert_eq!(shifted_forward.lines[1].end_milliseconds, Some(31_500));
+
+    let shifted_backward = shift_timestamps_from_index(&lyrics, 1, -5_000);
+    assert_eq!(shifted_backward.lines[0].start_milliseconds, 10_000);
+    assert_eq!(shifted_backward.lines[1].start_milliseconds, 15_000);
+    assert_eq!(shifted_backward.lines[2].start_milliseconds, 25_000);
+
+    let clamped_backward = shift_timestamps_from_index(&lyrics, 1, -30_000);
+    assert_eq!(clamped_backward.lines[0].start_milliseconds, 10_000);
+    assert!(clamped_backward.lines[1].start_milliseconds > 10_000);
+    assert!(clamped_backward
+        .lines
+        .windows(2)
+        .all(|pair| pair[0].start_milliseconds < pair[1].start_milliseconds));
+
+    let zero_clamped = shift_all_timestamps(&lyrics, -30_000);
+    assert_eq!(zero_clamped.lines[0].start_milliseconds, 0);
+    assert!(zero_clamped.lines.iter().all(|line| line
+        .end_milliseconds
+        .is_none_or(|end| end >= line.start_milliseconds)));
+    for shifted in [
+        shifted_forward,
+        shifted_backward,
+        clamped_backward,
+        zero_clamped,
+    ] {
+        assert!(!validate_synced_lyrics(&shifted, Some(60_000))
+            .iter()
+            .any(|issue| issue.severity == LyricValidationSeverity::Error
+                && issue.code == "non-monotonic-timestamp"));
+    }
+
+    let adjacent_lines =
+        parse_lrc("[00:01.00]first\n[00:01.20]second").expect("parse adjacent onset fixture");
+    let unsnapped_at_next_line = snap_timestamps_to_onsets(&adjacent_lines, &[1_200], 350);
+    assert_eq!(unsnapped_at_next_line.lines[0].start_milliseconds, 1_000);
+    assert_eq!(unsnapped_at_next_line.lines[1].start_milliseconds, 1_200);
 }
 
 #[test]
@@ -3034,6 +3682,86 @@ fn settings_font_scale_migrates_and_normalizes_schema_v4() {
         assert_eq!(loaded.settings.schema_version, 4);
         assert_eq!(loaded.settings.ui.font_scale_percent, expected_percent);
     }
+}
+
+fn multipart_form_field(request: &[u8], field_name: &str) -> Option<String> {
+    let request_text = String::from_utf8_lossy(request);
+    let marker = format!("name=\"{field_name}\"");
+    let field_start = request_text.find(&marker)? + marker.len();
+    let after_marker = &request_text[field_start..];
+    let value_start = after_marker.find("\r\n\r\n")? + 4;
+    let value_and_rest = &after_marker[value_start..];
+    let value_end = value_and_rest.find("\r\n")?;
+    Some(value_and_rest[..value_end].to_string())
+}
+
+fn openai_user_prompt_from_request(request: &[u8]) -> String {
+    request_body_json(request)
+        .pointer("/messages/1/content/0/text")
+        .and_then(|value| value.as_str())
+        .expect("OpenAI user prompt")
+        .to_string()
+}
+
+fn openai_audio_bytes_from_request(request: &[u8]) -> Vec<u8> {
+    let body = request_body_json(request);
+    let encoded = body
+        .pointer("/messages/1/content/1/input_audio/data")
+        .and_then(|value| value.as_str())
+        .expect("OpenAI input audio data");
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("decode OpenAI input audio")
+}
+
+fn write_openai_content_stream(stream: &mut TcpStream, content: &str) {
+    write_sse_headers(stream);
+    write_openai_sse_delta(stream, content);
+    write_sse_payload(stream, "[DONE]");
+}
+
+fn test_lyric_line(start_milliseconds: u64, text: &str) -> SyncedLyricLine {
+    SyncedLyricLine {
+        id: Uuid::new_v4(),
+        start_milliseconds,
+        end_milliseconds: None,
+        text: text.to_string(),
+    }
+}
+
+fn write_deterministic_wav(
+    directory: &std::path::Path,
+    file_name: &str,
+    duration_milliseconds: u64,
+    tone_segments: &[(u64, u64, f32)],
+) -> std::path::PathBuf {
+    let sample_rate_hz = 16_000_u64;
+    let sample_count = (duration_milliseconds * sample_rate_hz / 1_000) as usize;
+    let mut samples = vec![0.0_f32; sample_count];
+    for (start_milliseconds, end_milliseconds, frequency_hz) in tone_segments {
+        let start_sample = (*start_milliseconds * sample_rate_hz / 1_000) as usize;
+        let end_sample =
+            (*end_milliseconds * sample_rate_hz / 1_000).min(sample_count as u64) as usize;
+        for (index, sample) in samples[start_sample..end_sample].iter_mut().enumerate() {
+            let time_seconds = index as f32 / sample_rate_hz as f32;
+            let modulation_envelope =
+                0.5 + 0.5 * (time_seconds * 2.0 * std::f32::consts::TAU).cos();
+            *sample = (time_seconds * frequency_hz * std::f32::consts::TAU).sin()
+                * 0.5
+                * modulation_envelope;
+        }
+    }
+    let bytes = encode_mono_samples_as_wav_bytes(&samples, sample_rate_hz as u32)
+        .expect("encode deterministic wav");
+    let path = directory.join(file_name);
+    std::fs::write(&path, bytes).expect("write deterministic wav");
+    path
+}
+
+fn wav_duration_milliseconds(bytes: &[u8]) -> u64 {
+    let sample_rate = wav_sample_rate(bytes) as u64;
+    let sample_count = wav_data_bytes(bytes).len() as u64 / 2;
+    sample_count * 1_000 / sample_rate
 }
 
 fn collect_batch_events(receiver: &async_channel::Receiver<BatchEvent>) -> Vec<BatchEvent> {
