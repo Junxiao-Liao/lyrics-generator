@@ -98,12 +98,9 @@ fn output_requirements_section(
     let mut requirements = Vec::new();
     if let Some(chunk_window) = chunk_window {
         requirements.push(format!(
-            "Window {}/{}: this audio clip is segment {} of {}, extracted starting at absolute track time {}.",
+            "Window {}/{}: this request contains one clip from a longer track.",
             chunk_window.chunk_index + 1,
-            chunk_window.total_chunks,
-            chunk_window.chunk_index + 1,
-            chunk_window.total_chunks,
-            format_clock_timestamp(chunk_window.window_start_milliseconds)
+            chunk_window.total_chunks
         ));
         requirements.push(format!(
             "Emit timestamps relative to the start of THIS audio clip, from [00:00.00] through {}; never emit absolute track timestamps. The runtime adds the exact segment start offset deterministically.",
@@ -224,7 +221,7 @@ fn reference_material_section(
     if let Some(chunk_window) = chunk_window {
         if !chunk_window.prior_context_lines.is_empty() {
             sections.push(format!(
-                "PRIOR CONTEXT — ALREADY TRANSCRIBED (REFERENCE ONLY):\n{}",
+                "PRIOR LYRIC WORDS — ALREADY TRANSCRIBED (REFERENCE ONLY):\n{}",
                 chunk_window.prior_context_lines.join("\n")
             ));
         }

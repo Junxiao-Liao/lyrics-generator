@@ -3,7 +3,7 @@ use crate::theme::Theme;
 use crate::workspace::WorkspaceStep;
 use gpui::{
     actions, div, prelude::*, px, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
-    Focusable, Render, ScrollHandle, Window,
+    Focusable, ListState, Render, ScrollHandle, Window,
 };
 use lyrics_audio::audio_inspection::inspect_audio;
 use lyrics_audio::audio_playback::{AudioPlaybackHandle, PlaybackEvent};
@@ -11,7 +11,10 @@ use lyrics_audio::audio_preparation::prepare_audio_for_upload;
 use lyrics_core::api_provider::{ApiProviderPreset, ApiProviderProfile, AudioModelDescriptor};
 use lyrics_core::refinement::{LyricRefinementTurn, RefinementRole};
 use lyrics_core::song_metadata::is_supported_audio_path;
-use lyrics_core::song_queue::{LanguageScriptHint, SongQueueItem, SongQueueStatus};
+use lyrics_core::song_queue::{
+    GenerationTranscriptBlock, GenerationTranscriptBlockKind, LanguageScriptHint, SongQueueItem,
+    SongQueueStatus,
+};
 use lyrics_core::synced_lyrics::{
     count_lyric_changes, extract_lrc_payload, parse_lrc, recompute_inferred_line_endings,
     shift_all_timestamps, shift_timestamps_from_index, SyncedLyrics,
@@ -82,7 +85,41 @@ pub(crate) struct Toast {
     pub id: u64,
     pub kind: ToastKind,
     pub message: String,
+    pub copy_text: Option<String>,
     pub created_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FontScaleDragGesture {
+    pub rail_left_x: f32,
+    pub rail_width: f32,
+    pub thumb_radius: f32,
+    pub grab_offset: f32,
+    pub preview_fraction: f32,
+    pub viewport_width: f32,
+    pub viewport_height: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GenerationReaderTab {
+    Hints,
+    ModelOutput,
+}
+
+#[derive(Clone)]
+pub(crate) enum ReaderScrollbarDragTarget {
+    ScrollHandle(ScrollHandle),
+    List(ListState),
+}
+
+#[derive(Clone)]
+pub(crate) struct ReaderScrollbarDragGesture {
+    pub scrollbar_id: String,
+    pub target: ReaderScrollbarDragTarget,
+    pub track_top_y: f32,
+    pub track_height: f32,
+    pub thumb_height: f32,
+    pub grab_offset_y: f32,
 }
 
 pub(crate) enum BackgroundEvent {
@@ -90,6 +127,10 @@ pub(crate) enum BackgroundEvent {
         items: Vec<SongQueueItem>,
         unsupported_count: usize,
         duplicate_count: usize,
+    },
+    StoragePathOpenFinished {
+        path: PathBuf,
+        result: Result<(), String>,
     },
     ModelDiscoveryFinished {
         result: Result<Vec<AudioModelDescriptor>, String>,
@@ -187,8 +228,12 @@ pub struct LyricsGeneratorApp {
     pub(crate) playback_volume: f32,
     pub(crate) playback_volume_before_mute: f32,
     pub(crate) lyrics_scroll_handle: ScrollHandle,
-    pub(crate) stream_scroll_handle: ScrollHandle,
-    pub(crate) reasoning_scroll_handle: ScrollHandle,
+    pub(crate) generation_transcripts: HashMap<Uuid, Vec<GenerationTranscriptBlock>>,
+    pub(crate) generation_reader_tabs: HashMap<Uuid, GenerationReaderTab>,
+    pub(crate) generation_output_auto_shown: HashSet<Uuid>,
+    pub(crate) generation_hints_scroll_handles: HashMap<Uuid, ScrollHandle>,
+    pub(crate) generation_output_list_states: HashMap<Uuid, ListState>,
+    pub(crate) reader_scrollbar_drag: Option<ReaderScrollbarDragGesture>,
     pub(crate) auto_scroll_lyrics: bool,
     pub(crate) tap_to_sync_active: bool,
     pub(crate) last_auto_scrolled_line: Option<usize>,
@@ -200,12 +245,8 @@ pub struct LyricsGeneratorApp {
     pub(crate) export_selected_song_ids: HashSet<Uuid>,
     pub(crate) generation_started_at: HashMap<Uuid, Instant>,
     pub(crate) thinking_panel_expanded: bool,
-    pub(crate) generation_hints_panel_expanded: bool,
     pub(crate) language_hint_picker_open: bool,
-    pub(crate) font_scale_dragging: bool,
-    pub(crate) font_scale_drag_start_x: f32,
-    pub(crate) font_scale_drag_start_percent: u16,
-    pub(crate) font_scale_drag_width: f32,
+    pub(crate) font_scale_drag_gesture: Option<FontScaleDragGesture>,
     pub(crate) update_notice: Option<String>,
     pub(crate) available_update: Option<AvailableUpdate>,
     pub(crate) update_check_running: bool,
@@ -485,8 +526,12 @@ impl LyricsGeneratorApp {
             playback_volume: initial_playback_volume,
             playback_volume_before_mute: initial_playback_volume.max(0.05),
             lyrics_scroll_handle: ScrollHandle::new(),
-            stream_scroll_handle: ScrollHandle::new(),
-            reasoning_scroll_handle: ScrollHandle::new(),
+            generation_transcripts: HashMap::new(),
+            generation_reader_tabs: HashMap::new(),
+            generation_output_auto_shown: HashSet::new(),
+            generation_hints_scroll_handles: HashMap::new(),
+            generation_output_list_states: HashMap::new(),
+            reader_scrollbar_drag: None,
             auto_scroll_lyrics: true,
             tap_to_sync_active: false,
             last_auto_scrolled_line: None,
@@ -498,12 +543,8 @@ impl LyricsGeneratorApp {
             export_selected_song_ids: HashSet::new(),
             generation_started_at: HashMap::new(),
             thinking_panel_expanded: true,
-            generation_hints_panel_expanded: false,
             language_hint_picker_open: false,
-            font_scale_dragging: false,
-            font_scale_drag_start_x: 0.0,
-            font_scale_drag_start_percent: DEFAULT_FONT_SCALE_PERCENT,
-            font_scale_drag_width: 1.0,
+            font_scale_drag_gesture: None,
             update_notice: None,
             available_update: None,
             update_check_running: false,
@@ -564,12 +605,33 @@ impl LyricsGeneratorApp {
         message: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
+        self.toast_with_optional_copy_text(kind, message, None, cx);
+    }
+
+    pub(crate) fn toast_with_copy_text(
+        &mut self,
+        kind: ToastKind,
+        message: impl Into<String>,
+        copy_text: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_with_optional_copy_text(kind, message, Some(copy_text), cx);
+    }
+
+    fn toast_with_optional_copy_text(
+        &mut self,
+        kind: ToastKind,
+        message: impl Into<String>,
+        copy_text: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let toast_id = self.next_toast_id;
         self.next_toast_id += 1;
         self.toasts.push(Toast {
             id: toast_id,
             kind,
             message: message.into(),
+            copy_text,
             created_at: Instant::now(),
         });
         self.toasts.sort_by_key(|toast| toast.created_at);
@@ -906,14 +968,19 @@ impl LyricsGeneratorApp {
         let api_key = self.resolved_api_key(&profile, cx);
         let first_item_id = items.first().map(|item| item.id);
         for item in &items {
+            let list_state = self.generation_output_list_state(item.id);
             if let Some(song) = self.songs.iter_mut().find(|song| song.id == item.id) {
                 song.status = SongQueueStatus::Queued;
-                song.streamed_output.clear();
-                song.streamed_reasoning.clear();
+                self.generation_transcripts.remove(&song.id);
+                song.partial_streamed_lyrics.clear();
+                song.refinement_streamed_output.clear();
                 song.generation_diagnostics = None;
                 self.generation_started_at.remove(&song.id);
-                self.stream_scroll_handle.scroll_to_bottom();
-                self.reasoning_scroll_handle.scroll_to_bottom();
+                self.generation_reader_tabs
+                    .insert(song.id, GenerationReaderTab::Hints);
+                self.generation_output_auto_shown.remove(&song.id);
+                list_state.reset(0);
+                list_state.set_follow_mode(gpui::FollowMode::Tail);
                 self.thinking_panel_expanded = true;
             }
         }
@@ -948,7 +1015,7 @@ impl LyricsGeneratorApp {
         let Some(song) = self.songs.iter_mut().find(|song| song.id == song_id) else {
             return;
         };
-        let Some(payload) = extract_lrc_payload(&song.streamed_output) else {
+        let Some(payload) = extract_lrc_payload(&song.partial_streamed_lyrics) else {
             self.toast(ToastKind::Warning, self.text("lyrics-empty-hint"), cx);
             return;
         };
@@ -1075,6 +1142,19 @@ impl LyricsGeneratorApp {
                 status,
                 message,
             } => {
+                if matches!(
+                    status,
+                    SongQueueStatus::PreparingAudio
+                        | SongQueueStatus::WaitingForModel
+                        | SongQueueStatus::Thinking
+                        | SongQueueStatus::StreamingLyrics
+                ) && self.selected_song_id == Some(song_id)
+                    && !self.generation_output_auto_shown.contains(&song_id)
+                {
+                    self.generation_reader_tabs
+                        .insert(song_id, GenerationReaderTab::ModelOutput);
+                    self.generation_output_auto_shown.insert(song_id);
+                }
                 let failed_file_name =
                     if let Some(song) = self.songs.iter_mut().find(|song| song.id == song_id) {
                         if matches!(
@@ -1102,14 +1182,51 @@ impl LyricsGeneratorApp {
                     self.toast(ToastKind::Error, detail, cx);
                 }
             }
-            BatchEvent::TranscriptionReasoningChunk { song_id, chunk } => {
-                let near_bottom = -f32::from(self.reasoning_scroll_handle.offset().y)
-                    >= f32::from(self.reasoning_scroll_handle.max_offset().y) - 32.0;
-                if let Some(song) = self.songs.iter_mut().find(|song| song.id == song_id) {
-                    song.streamed_reasoning.push_str(&chunk);
+            BatchEvent::GenerationTranscriptChunk {
+                song_id,
+                clip_index,
+                kind,
+                reasoning_summary,
+                chunk,
+            } => {
+                if self.songs.iter().any(|song| song.id == song_id) {
+                    let list_state = self.generation_output_list_state(song_id);
+                    let mut remaining_chunk = chunk.as_str();
+                    while !remaining_chunk.is_empty() {
+                        let mut slice_end = remaining_chunk
+                            .len()
+                            .min(GENERATION_TRANSCRIPT_EVENT_SLICE_BYTES);
+                        while !remaining_chunk.is_char_boundary(slice_end) {
+                            slice_end -= 1;
+                        }
+                        let (transcript_slice, rest) = remaining_chunk.split_at(slice_end);
+                        remaining_chunk = rest;
+                        let mutation = append_generation_transcript_chunk(
+                            self.generation_transcripts.entry(song_id).or_default(),
+                            clip_index,
+                            kind,
+                            reasoning_summary,
+                            transcript_slice,
+                        );
+                        match mutation {
+                            GenerationTranscriptAppend::AppendedToBlock { index } => {
+                                list_state.remeasure_items(index..index + 1);
+                            }
+                            GenerationTranscriptAppend::NewBlock { index } => {
+                                list_state.splice(index..index, 1);
+                            }
+                        }
+                    }
                 }
-                if near_bottom {
-                    self.reasoning_scroll_handle.scroll_to_bottom();
+            }
+            BatchEvent::PartialLyricsDelta { song_id, chunk } => {
+                if let Some(song) = self.songs.iter_mut().find(|song| song.id == song_id) {
+                    song.partial_streamed_lyrics.push_str(&chunk);
+                }
+            }
+            BatchEvent::PartialLyricsSnapshot { song_id, text } => {
+                if let Some(song) = self.songs.iter_mut().find(|song| song.id == song_id) {
+                    song.partial_streamed_lyrics = text;
                 }
             }
             BatchEvent::GenerationDiagnosticsUpdated {
@@ -1118,16 +1235,6 @@ impl LyricsGeneratorApp {
             } => {
                 if let Some(song) = self.songs.iter_mut().find(|song| song.id == song_id) {
                     song.generation_diagnostics = Some(diagnostics);
-                }
-            }
-            BatchEvent::TranscriptionStreamChunk { song_id, chunk } => {
-                let near_bottom = -f32::from(self.stream_scroll_handle.offset().y)
-                    >= f32::from(self.stream_scroll_handle.max_offset().y) - 32.0;
-                if let Some(song) = self.songs.iter_mut().find(|song| song.id == song_id) {
-                    song.streamed_output.push_str(&chunk);
-                }
-                if near_bottom {
-                    self.stream_scroll_handle.scroll_to_bottom();
                 }
             }
             BatchEvent::TranscriptionFinished { song_id, lyrics } => {
@@ -1247,6 +1354,24 @@ impl LyricsGeneratorApp {
                     );
                 }
             }
+            BackgroundEvent::StoragePathOpenFinished { path, result } => {
+                if let Err(error) = result {
+                    self.log_runtime_error(
+                        format!("failed to open {}: {error}", path.display()),
+                        cx,
+                    );
+                    self.toast_with_copy_text(
+                        ToastKind::Error,
+                        format!(
+                            "{}: {} — {error}",
+                            self.text("open-folder-failed"),
+                            path.display()
+                        ),
+                        path.display().to_string(),
+                        cx,
+                    );
+                }
+            }
             BackgroundEvent::ModelDiscoveryFinished { result } => {
                 self.model_discovery_running = false;
                 match result {
@@ -1303,7 +1428,7 @@ impl LyricsGeneratorApp {
                 if generation == self.refinement_generation && !cancellation.load(Ordering::Relaxed)
                 {
                     if let Some(song) = self.songs.iter_mut().find(|song| song.id == song_id) {
-                        song.streamed_output.push_str(&chunk);
+                        song.refinement_streamed_output.push_str(&chunk);
                     }
                 }
             }
@@ -1567,6 +1692,9 @@ impl LyricsGeneratorApp {
         if self.settings.ui.font_scale_percent != percent {
             self.settings.ui.font_scale_percent = percent;
             self.apply_input_theme(cx);
+            for list_state in self.generation_output_list_states.values() {
+                list_state.remeasure();
+            }
             if persist {
                 self.persist_settings(cx);
             }
@@ -1575,13 +1703,51 @@ impl LyricsGeneratorApp {
     }
 
     pub(crate) fn reset_font_scale_percent(&mut self, cx: &mut Context<Self>) {
+        self.font_scale_drag_gesture = None;
         self.set_font_scale_percent(DEFAULT_FONT_SCALE_PERCENT, true, cx);
     }
 
-    pub(crate) fn finish_font_scale_drag(&mut self, cx: &mut Context<Self>) {
-        self.font_scale_dragging = false;
-        self.persist_settings(cx);
-        cx.notify();
+    pub(crate) fn font_scale_fraction_for_gesture(
+        gesture: &FontScaleDragGesture,
+        pointer_x: f32,
+    ) -> Option<f32> {
+        let start = gesture.rail_left_x + gesture.thumb_radius;
+        let travel = gesture.rail_width - gesture.thumb_radius * 2.0;
+        (travel > 0.0).then(|| ((pointer_x - gesture.grab_offset - start) / travel).clamp(0.0, 1.0))
+    }
+
+    pub(crate) fn update_font_scale_drag_preview(
+        &mut self,
+        pointer_x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(mut gesture) = self.font_scale_drag_gesture {
+            if let Some(fraction) = Self::font_scale_fraction_for_gesture(&gesture, pointer_x) {
+                gesture.preview_fraction = fraction;
+                self.font_scale_drag_gesture = Some(gesture);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn finish_font_scale_drag(&mut self, pointer_x: f32, cx: &mut Context<Self>) {
+        let Some(gesture) = self.font_scale_drag_gesture.take() else {
+            return;
+        };
+        let fraction = Self::font_scale_fraction_for_gesture(&gesture, pointer_x)
+            .unwrap_or(gesture.preview_fraction);
+        let percent = Self::font_scale_percent_from_fraction(fraction);
+        if percent != self.settings.ui.font_scale_percent {
+            self.set_font_scale_percent(percent, true, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_font_scale_drag(&mut self, cx: &mut Context<Self>) {
+        if self.font_scale_drag_gesture.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub(crate) fn adjust_playback_volume(&mut self, offset: f32, cx: &mut Context<Self>) {
@@ -1652,16 +1818,29 @@ impl LyricsGeneratorApp {
         self.songs.iter_mut().find(|song| song.id == id)
     }
 
+    pub(crate) fn generation_hints_scroll_handle(&mut self, song_id: Uuid) -> ScrollHandle {
+        self.generation_hints_scroll_handles
+            .entry(song_id)
+            .or_default()
+            .clone()
+    }
+
+    pub(crate) fn generation_output_list_state(&mut self, song_id: Uuid) -> ListState {
+        self.generation_output_list_states
+            .entry(song_id)
+            .or_insert_with(|| {
+                let state = ListState::new(0, gpui::ListAlignment::Top, px(600.0));
+                state.set_follow_mode(gpui::FollowMode::Tail);
+                state
+            })
+            .clone()
+    }
+
     pub(crate) fn select_song(&mut self, song_id: Uuid, cx: &mut Context<Self>) {
         self.selected_song_id = Some(song_id);
         self.selected_line_index = None;
         self.tap_to_sync_active = false;
         self.last_auto_scrolled_line = None;
-        self.generation_hints_panel_expanded = self
-            .songs
-            .iter()
-            .find(|song| song.id == song_id)
-            .is_some_and(|song| song.generation_hints.has_any_hint());
         if self.playback_song_id != Some(song_id) {
             if let Some(song) = self.songs.iter().find(|song| song.id == song_id) {
                 self.playback.load(song.source_path.clone());
@@ -1679,6 +1858,11 @@ impl LyricsGeneratorApp {
         self.songs.retain(|song| song.id != song_id);
         self.export_selected_song_ids.remove(&song_id);
         self.generation_started_at.remove(&song_id);
+        self.generation_transcripts.remove(&song_id);
+        self.generation_reader_tabs.remove(&song_id);
+        self.generation_output_auto_shown.remove(&song_id);
+        self.generation_hints_scroll_handles.remove(&song_id);
+        self.generation_output_list_states.remove(&song_id);
         if self.songs.is_empty() {
             self.workspace_step = WorkspaceStep::Import;
         }
@@ -1717,11 +1901,28 @@ impl LyricsGeneratorApp {
             self.toast(ToastKind::Warning, self.text("follow-up-unsupported"), cx);
             return;
         }
-        let Some(song) = self.selected_song().cloned() else {
+        let Some((
+            song_id,
+            source_path,
+            generation_hints,
+            metadata,
+            current_lyrics,
+            refinement_history,
+        )) = self.selected_song().map(|song| {
+            (
+                song.id,
+                song.source_path.clone(),
+                song.generation_hints.clone(),
+                song.metadata.clone(),
+                editable_lyrics(song),
+                song.refinement_history.clone(),
+            )
+        })
+        else {
             self.toast(ToastKind::Warning, self.text("no-song-selected"), cx);
             return;
         };
-        let Some(current_lyrics) = editable_lyrics(&song) else {
+        let Some(current_lyrics) = current_lyrics else {
             self.toast(ToastKind::Warning, self.text("lyrics-empty-hint"), cx);
             return;
         };
@@ -1730,11 +1931,9 @@ impl LyricsGeneratorApp {
         let cancellation = Arc::new(AtomicBool::new(false));
         self.refinement_cancelled = Some(cancellation.clone());
         self.refinement_running = true;
-        let refinement_history = song.refinement_history.clone();
-        if let Some(song) = self.selected_song_mut() {
+        if let Some(song) = self.songs.iter_mut().find(|song| song.id == song_id) {
             song.status = SongQueueStatus::RefiningLyrics;
-            song.streamed_output.clear();
-            song.streamed_reasoning.clear();
+            song.refinement_streamed_output.clear();
             song.refinement_history.push(LyricRefinementTurn {
                 role: RefinementRole::User,
                 message: critique.clone(),
@@ -1743,68 +1942,65 @@ impl LyricsGeneratorApp {
         let api_key = self.resolved_api_key(&profile, cx);
         let sender = self.background_event_sender.clone();
         let temp_audio_dir = self.paths.temp_audio_dir.clone();
-        let song_id = song.id;
         let request_cancellation = cancellation.clone();
         std::thread::spawn(move || {
-            let result =
-                prepare_audio_for_upload(&song.source_path, profile.protocol, &temp_audio_dir)
-                    .map_err(|error| format!("{error:#}"))
-                    .and_then(|prepared| {
-                        let stream_sender = sender.clone();
-                        let stream_cancellation = request_cancellation.clone();
-                        let mut buffered_chunk = String::new();
-                        let mut last_flush = Instant::now();
-                        let result = {
-                            let mut chunk_callback = |event: StreamEvent<'_>| {
-                                let StreamEvent::Content(chunk) = event else {
-                                    return;
-                                };
-                                buffered_chunk.push_str(chunk);
-                                if buffered_chunk.len() >= 256
-                                    || buffered_chunk.contains('\n')
-                                    || last_flush.elapsed() >= Duration::from_millis(40)
-                                {
-                                    let chunk = std::mem::take(&mut buffered_chunk);
-                                    last_flush = Instant::now();
-                                    let _ = stream_sender.send_blocking(
-                                        BackgroundEvent::RefinementStreamChunk {
-                                            song_id,
-                                            generation: refinement_generation,
-                                            cancellation: stream_cancellation.clone(),
-                                            chunk,
-                                        },
-                                    );
-                                }
+            let result = prepare_audio_for_upload(&source_path, profile.protocol, &temp_audio_dir)
+                .map_err(|error| format!("{error:#}"))
+                .and_then(|prepared| {
+                    let stream_sender = sender.clone();
+                    let stream_cancellation = request_cancellation.clone();
+                    let mut buffered_chunk = String::new();
+                    let mut last_flush = Instant::now();
+                    let result = {
+                        let mut chunk_callback = |event: StreamEvent<'_>| {
+                            let StreamEvent::PartialLyricsDelta(chunk) = event else {
+                                return;
                             };
-                            let chunk_callback: &mut StreamEventHandler<'_> = &mut chunk_callback;
-                            refine_audio_lyrics(
-                                &profile,
-                                api_key.as_ref(),
-                                LyricRefinementRequest {
-                                    prepared_audio: &prepared,
-                                    current_lyrics: &current_lyrics,
-                                    critique: &critique,
-                                    refinement_history: &refinement_history,
-                                    generation_hints: Some(&song.generation_hints),
-                                    metadata: Some(&song.metadata),
-                                },
-                                Some(request_cancellation.as_ref()),
-                                Some(chunk_callback),
-                            )
-                            .map_err(|error| format!("{error:#}"))
+                            buffered_chunk.push_str(chunk);
+                            if buffered_chunk.len() >= 256
+                                || buffered_chunk.contains('\n')
+                                || last_flush.elapsed() >= Duration::from_millis(40)
+                            {
+                                let chunk = std::mem::take(&mut buffered_chunk);
+                                last_flush = Instant::now();
+                                let _ = stream_sender.send_blocking(
+                                    BackgroundEvent::RefinementStreamChunk {
+                                        song_id,
+                                        generation: refinement_generation,
+                                        cancellation: stream_cancellation.clone(),
+                                        chunk,
+                                    },
+                                );
+                            }
                         };
-                        if !buffered_chunk.is_empty() {
-                            let _ = stream_sender.send_blocking(
-                                BackgroundEvent::RefinementStreamChunk {
-                                    song_id,
-                                    generation: refinement_generation,
-                                    cancellation: stream_cancellation,
-                                    chunk: buffered_chunk,
-                                },
-                            );
-                        }
-                        result
-                    });
+                        let chunk_callback: &mut StreamEventHandler<'_> = &mut chunk_callback;
+                        refine_audio_lyrics(
+                            &profile,
+                            api_key.as_ref(),
+                            LyricRefinementRequest {
+                                prepared_audio: &prepared,
+                                current_lyrics: &current_lyrics,
+                                critique: &critique,
+                                refinement_history: &refinement_history,
+                                generation_hints: Some(&generation_hints),
+                                metadata: Some(&metadata),
+                            },
+                            Some(request_cancellation.as_ref()),
+                            Some(chunk_callback),
+                        )
+                        .map_err(|error| format!("{error:#}"))
+                    };
+                    if !buffered_chunk.is_empty() {
+                        let _ =
+                            stream_sender.send_blocking(BackgroundEvent::RefinementStreamChunk {
+                                song_id,
+                                generation: refinement_generation,
+                                cancellation: stream_cancellation,
+                                chunk: buffered_chunk,
+                            });
+                    }
+                    result
+                });
             let _ = sender.send_blocking(BackgroundEvent::RefinementFinished {
                 song_id,
                 generation: refinement_generation,
@@ -1990,15 +2186,14 @@ impl LyricsGeneratorApp {
                     song.generation_hints
                         .reference_lyrics
                         .as_deref()
-                        .unwrap_or("")
-                        .to_string(),
+                        .unwrap_or(""),
                     song.status.is_actively_generating(),
                 )
             })
-            .unwrap_or_else(|| (String::new(), false));
+            .unwrap_or(("", false));
         self.song_reference_lyrics_input.update(cx, |input, _cx| {
-            if input.content() != content {
-                input.set_content(&content);
+            if input.content_text() != content {
+                input.set_content(content);
             }
             input.set_read_only(read_only);
         });
@@ -2034,18 +2229,21 @@ impl LyricsGeneratorApp {
 
     pub(crate) fn select_lyric_line(&mut self, line_index: usize, cx: &mut Context<Self>) {
         self.selected_line_index = Some(line_index);
-        if let Some(song) = self.selected_song().cloned() {
-            if let Some(lyrics) = editable_lyrics(&song) {
-                if let Some(line) = lyrics.lines.get(line_index) {
-                    let start_milliseconds = line.start_milliseconds;
-                    if self.playback_song_id != Some(song.id) {
-                        self.playback.load(song.source_path.clone());
-                        self.playback_song_id = Some(song.id);
-                    }
-                    self.playback.seek(start_milliseconds);
-                    self.playback.play();
-                }
+        let playback_target = self.selected_song().and_then(|song| {
+            editable_lyrics(song).and_then(|lyrics| {
+                lyrics
+                    .lines
+                    .get(line_index)
+                    .map(|line| (song.id, song.source_path.clone(), line.start_milliseconds))
+            })
+        });
+        if let Some((song_id, source_path, start_milliseconds)) = playback_target {
+            if self.playback_song_id != Some(song_id) {
+                self.playback.load(source_path);
+                self.playback_song_id = Some(song_id);
             }
+            self.playback.seek(start_milliseconds);
+            self.playback.play();
         }
         self.sync_lyric_edit_inputs(cx);
         cx.notify();
@@ -2352,25 +2550,63 @@ impl LyricsGeneratorApp {
         });
     }
 
-    pub(crate) fn open_storage_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if let Err(error) = open_in_file_manager(&path) {
-            self.log_runtime_error(format!("failed to open file manager: {error}"), cx);
-            self.toast(ToastKind::Error, error.to_string(), cx);
-        }
+    pub(crate) fn open_storage_path(&mut self, path: PathBuf, _cx: &mut Context<Self>) {
+        let sender = self.background_event_sender.clone();
+        std::thread::spawn(move || {
+            let result = open_in_file_manager(&path).map_err(|error| format!("{error:#}"));
+            let _ = sender.send_blocking(BackgroundEvent::StoragePathOpenFinished { path, result });
+        });
     }
 
     pub(crate) fn open_update_download_folder(&mut self, cx: &mut Context<Self>) {
         let path = self.paths.cache_dir.join("updates");
-        let result = std::fs::create_dir_all(&path)
-            .map_err(|error| anyhow::anyhow!(error))
-            .and_then(|_| open_in_file_manager(&path));
-        if let Err(error) = result {
+        if let Err(error) = std::fs::create_dir_all(&path) {
             self.log_runtime_error(
-                format!("failed to open update download folder: {error}"),
+                format!("failed to create update download folder: {error}"),
                 cx,
             );
             self.toast(ToastKind::Error, error.to_string(), cx);
+            return;
         }
+        self.open_storage_path(path, cx);
+    }
+}
+
+const GENERATION_TRANSCRIPT_EVENT_SLICE_BYTES: usize = 4 * 1024;
+const GENERATION_TRANSCRIPT_BLOCK_TARGET_BYTES: usize = 16 * 1024;
+
+enum GenerationTranscriptAppend {
+    AppendedToBlock { index: usize },
+    NewBlock { index: usize },
+}
+
+fn append_generation_transcript_chunk(
+    transcript: &mut Vec<GenerationTranscriptBlock>,
+    clip_index: Option<usize>,
+    kind: GenerationTranscriptBlockKind,
+    reasoning_summary: bool,
+    chunk: &str,
+) -> GenerationTranscriptAppend {
+    if let Some(last_block) = transcript.last_mut() {
+        if last_block.clip_index == clip_index
+            && last_block.kind == kind
+            && last_block.reasoning_summary == reasoning_summary
+            && last_block.text.len() + chunk.len() <= GENERATION_TRANSCRIPT_BLOCK_TARGET_BYTES
+        {
+            last_block.text.push_str(chunk);
+            return GenerationTranscriptAppend::AppendedToBlock {
+                index: transcript.len() - 1,
+            };
+        }
+    }
+    transcript.push(GenerationTranscriptBlock {
+        clip_index,
+        kind,
+        reasoning_summary,
+        text: chunk.to_string(),
+    });
+    GenerationTranscriptAppend::NewBlock {
+        index: transcript.len() - 1,
     }
 }
 
@@ -2531,10 +2767,13 @@ impl Render for LyricsGeneratorApp {
         if self.workspace_step != WorkspaceStep::Adjust {
             self.tap_to_sync_active = false;
         }
+        if self.active_tab != AppTab::Settings && self.font_scale_drag_gesture.is_some() {
+            self.font_scale_drag_gesture = None;
+        }
         let theme = self.theme(window);
         let compact_top_bar = window.viewport_size().width < px(1050.0);
         let content = match self.active_tab {
-            AppTab::Workspace => self.workspace_view(theme, cx),
+            AppTab::Workspace => self.workspace_view(theme, window, cx),
             AppTab::ModelsApi => self.models_api_view(theme, cx),
             AppTab::Settings => self.settings_view(theme, cx),
         };
@@ -2594,7 +2833,10 @@ impl Render for LyricsGeneratorApp {
                     this.adjust_playback_volume(offset, cx);
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
-                    if this.language_hint_picker_open {
+                    if this.font_scale_drag_gesture.is_some() {
+                        this.cancel_font_scale_drag(cx);
+                        cx.stop_propagation();
+                    } else if this.language_hint_picker_open {
                         this.language_hint_picker_open = false;
                         cx.stop_propagation();
                         cx.notify();

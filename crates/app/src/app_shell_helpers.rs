@@ -1,7 +1,7 @@
 use crate::app_view::{AppTab, LyricsGeneratorApp, ToastKind};
 use crate::theme::{with_alpha, Theme};
 use crate::ui_controls::{
-    body_text, button_with_handler, caption_text, chip_with_handler, section_title,
+    body_text, button_with_handler, button_with_id, caption_text, chip_with_handler, section_title,
     truncate_middle_for_width, ButtonTone,
 };
 use crate::workspace::{active_batch_phase_key, queue_status_label};
@@ -453,6 +453,23 @@ impl LyricsGeneratorApp {
                             .bg(color),
                     )
                     .child(div().flex_1().min_w_0().child(toast.message.clone()))
+                    .children(toast.copy_text.clone().map(|copy_text| {
+                        button_with_id(
+                            theme,
+                            format!("toast-copy-path-{toast_id}").into(),
+                            self.text("copy-path").into(),
+                            ButtonTone::Ghost,
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    copy_text.clone(),
+                                ));
+                                this.dismiss_toast(toast_id, cx);
+                                this.toast(ToastKind::Success, this.text("path-copied"), cx);
+                            }),
+                        )
+                        .into_any_element()
+                    }))
                     .child(
                         div()
                             .id(("toast-dismiss-button", toast_id))

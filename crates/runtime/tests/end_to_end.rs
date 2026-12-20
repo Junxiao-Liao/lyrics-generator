@@ -11,8 +11,8 @@ use lyrics_core::output_file_naming::{
 };
 use lyrics_core::song_metadata::SongMetadata;
 use lyrics_core::song_queue::{
-    AudioEmbeddingTarget, ExportPreferences, LanguageScriptHint, SongGenerationHints,
-    SongQueueItem, SongQueueStatus, TimestampAlignmentMode,
+    AudioEmbeddingTarget, ExportPreferences, GenerationTranscriptBlockKind, LanguageScriptHint,
+    SongGenerationHints, SongQueueItem, SongQueueStatus, TimestampAlignmentMode,
 };
 use lyrics_core::synced_lyrics::{
     format_lrc, format_lrc_timestamp, format_plain_text, parse_lrc, shift_all_timestamps,
@@ -276,11 +276,49 @@ fn transcription_api_sends_multipart_audio_without_forcing_language() {
     profile.base_url = base_url;
     profile.selected_model_id = "whisper-test".to_string();
     let key = test_key();
-    let lyrics = transcribe_audio(&profile, Some(&key), &prepared, None, None, None, None)
-        .expect("transcription API result");
+    let mut transcript_parts = Vec::new();
+    let mut partial_chunks = Vec::new();
+    let lyrics = {
+        let mut event_callback = |event: StreamEvent<'_>| match event {
+            StreamEvent::TranscriptChunk {
+                kind,
+                reasoning_summary,
+                text,
+                ..
+            } => transcript_parts.push((kind, reasoning_summary, text.to_string())),
+            StreamEvent::PartialLyricsDelta(chunk) => partial_chunks.push(chunk.to_string()),
+            _ => {}
+        };
+        let event_callback: &mut StreamEventHandler<'_> = &mut event_callback;
+        transcribe_audio(
+            &profile,
+            Some(&key),
+            &prepared,
+            None,
+            None,
+            None,
+            Some(event_callback),
+        )
+        .expect("transcription API result")
+    };
     assert_eq!(lyrics.lines.len(), 2);
     assert_eq!(lyrics.detected_language.as_deref(), Some("english"));
     assert_eq!(lyrics.lines[1].start_milliseconds, 1250);
+    let formatted = format_lrc(&lyrics, None);
+    assert_eq!(
+        transcript_parts,
+        vec![(
+            GenerationTranscriptBlockKind::FormattedTranscriptionFallback,
+            false,
+            formatted.clone()
+        )]
+    );
+    assert_eq!(partial_chunks, vec![formatted]);
+    assert!(!transcript_parts.iter().any(|(kind, _, _)| matches!(
+        kind,
+        GenerationTranscriptBlockKind::ProviderReasoning
+            | GenerationTranscriptBlockKind::ProviderAnswer
+    )));
     let request = requests.recv().expect("recorded request");
     let request_text = String::from_utf8_lossy(&request);
     assert!(request_text.contains("multipart/form-data"));
@@ -365,7 +403,7 @@ fn openai_chat_audio_streams_sse_chunks_with_keepalive_comments() {
     let mut streamed_chunks = Vec::new();
     let lyrics = {
         let mut chunk_callback = |event: StreamEvent<'_>| {
-            if let StreamEvent::Content(chunk) = event {
+            if let StreamEvent::PartialLyricsDelta(chunk) = event {
                 streamed_chunks.push(chunk.to_string());
             }
         };
@@ -415,8 +453,12 @@ fn openai_chat_audio_falls_back_when_server_returns_non_streaming_json() {
         json_response(json!({
             "choices": [{
                 "message": {
+                    "reasoning_details": [
+                        { "type": "reasoning.summary", "summary": "summary with  preserved spaces " },
+                        { "type": "reasoning.text", "text": "thinking draft\nbefore answer" }
+                    ],
                     "content": [
-                        { "type": "text", "text": "[00:01.00]json fallback line" }
+                        { "type": "text", "text": "[00:01.00]json fallback line\n[00:02.00]second  spaced line" }
                     ]
                 }
             }]
@@ -427,11 +469,19 @@ fn openai_chat_audio_falls_back_when_server_returns_non_streaming_json() {
     profile.selected_model_id = "audio-chat-test".to_string();
     let key = test_key();
     let mut streamed_chunks = Vec::new();
+    let mut transcript_parts = Vec::new();
     let lyrics = {
-        let mut chunk_callback = |event: StreamEvent<'_>| {
-            if let StreamEvent::Content(chunk) = event {
+        let mut chunk_callback = |event: StreamEvent<'_>| match event {
+            StreamEvent::PartialLyricsDelta(chunk) => {
                 streamed_chunks.push(chunk.to_string());
             }
+            StreamEvent::TranscriptChunk {
+                kind,
+                reasoning_summary,
+                text,
+                ..
+            } => transcript_parts.push((kind, reasoning_summary, text.to_string())),
+            _ => {}
         };
         let chunk_callback: &mut StreamEventHandler<'_> = &mut chunk_callback;
         transcribe_audio(
@@ -445,8 +495,33 @@ fn openai_chat_audio_falls_back_when_server_returns_non_streaming_json() {
         )
         .expect("non-streaming JSON fallback")
     };
+    assert_eq!(lyrics.lines.len(), 2);
     assert_eq!(lyrics.lines[0].text, "json fallback line");
-    assert_eq!(streamed_chunks.len(), 1);
+    assert_eq!(lyrics.lines[1].text, "second  spaced line");
+    assert_eq!(
+        streamed_chunks,
+        vec!["[00:01.00]json fallback line\n[00:02.00]second  spaced line"]
+    );
+    assert_eq!(
+        transcript_parts,
+        vec![
+            (
+                GenerationTranscriptBlockKind::ProviderReasoning,
+                true,
+                "summary with  preserved spaces ".to_string()
+            ),
+            (
+                GenerationTranscriptBlockKind::ProviderReasoning,
+                false,
+                "thinking draft\nbefore answer".to_string()
+            ),
+            (
+                GenerationTranscriptBlockKind::ProviderAnswer,
+                false,
+                "[00:01.00]json fallback line\n[00:02.00]second  spaced line".to_string()
+            )
+        ]
+    );
     let body = request_body_json(&requests.recv().expect("recorded request"));
     assert_eq!(
         body.get("stream").and_then(|value| value.as_bool()),
@@ -514,7 +589,7 @@ fn streaming_transcription_cancels_immediately_on_infinite_loop() {
     let started = std::time::Instant::now();
     let result = {
         let mut chunk_callback = |event: StreamEvent<'_>| {
-            if !matches!(event, StreamEvent::Content(_)) {
+            if !matches!(event, StreamEvent::PartialLyricsDelta(_)) {
                 return;
             }
             chunk_count += 1;
@@ -624,7 +699,7 @@ fn streaming_transcription_aborts_on_runaway_size_limit() {
     let started = std::time::Instant::now();
     let result = {
         let mut chunk_callback = |event: StreamEvent<'_>| {
-            if let StreamEvent::Content(chunk) = event {
+            if let StreamEvent::PartialLyricsDelta(chunk) = event {
                 streamed_byte_count += chunk.len();
             }
         };
@@ -780,7 +855,7 @@ fn gemini_streams_sse_candidates_and_supports_cancellation() {
     let mut streamed_chunks = Vec::new();
     let lyrics = {
         let mut chunk_callback = |event: StreamEvent<'_>| {
-            if let StreamEvent::Content(chunk) = event {
+            if let StreamEvent::PartialLyricsDelta(chunk) = event {
                 streamed_chunks.push(chunk.to_string());
             }
         };
@@ -809,7 +884,7 @@ fn gemini_streams_sse_candidates_and_supports_cancellation() {
     let mut chunk_count = 0usize;
     let result = {
         let mut chunk_callback = |event: StreamEvent<'_>| {
-            if !matches!(event, StreamEvent::Content(_)) {
+            if !matches!(event, StreamEvent::PartialLyricsDelta(_)) {
                 return;
             }
             chunk_count += 1;
@@ -833,6 +908,91 @@ fn gemini_streams_sse_candidates_and_supports_cancellation() {
             .contains("operation cancelled")
     );
     server.join().expect("Gemini streaming server");
+}
+
+#[test]
+fn gemini_non_streaming_fallback_preserves_alternating_thought_and_answer_order() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let prepared = prepare_audio_for_upload(
+        &audio_path,
+        lyrics_core::api_provider::AudioApiProtocol::GoogleGeminiNative,
+        temporary.path(),
+    )
+    .expect("prepare audio");
+    let (base_url, _requests, server) = start_mock_server(1, move |_| {
+        json_response(json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "first thought [00:00.00] " },
+                        { "text": "[00:01.00]first " },
+                        { "thought": true, "text": "second thought [00:00.30]" },
+                        { "text": "line\n[00:02.00]second line" }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        }))
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomGemini);
+    profile.base_url = base_url;
+    profile.selected_model_id = "gemini-audio-test".to_string();
+    let key = test_key();
+    let mut transcript_parts = Vec::new();
+    let mut finish_reasons = Vec::new();
+    let lyrics = {
+        let mut chunk_callback = |event: StreamEvent<'_>| match event {
+            StreamEvent::TranscriptChunk {
+                kind,
+                reasoning_summary,
+                text,
+                ..
+            } => transcript_parts.push((kind, reasoning_summary, text.to_string())),
+            StreamEvent::FinishReason(reason) => finish_reasons.push(reason.to_string()),
+            _ => {}
+        };
+        let chunk_callback: &mut StreamEventHandler<'_> = &mut chunk_callback;
+        transcribe_audio(
+            &profile,
+            Some(&key),
+            &prepared,
+            None,
+            None,
+            None,
+            Some(chunk_callback),
+        )
+        .expect("Gemini non-streaming fallback")
+    };
+    assert_eq!(
+        transcript_parts,
+        vec![
+            (
+                GenerationTranscriptBlockKind::ProviderReasoning,
+                false,
+                "first thought [00:00.00] ".to_string()
+            ),
+            (
+                GenerationTranscriptBlockKind::ProviderAnswer,
+                false,
+                "[00:01.00]first ".to_string()
+            ),
+            (
+                GenerationTranscriptBlockKind::ProviderReasoning,
+                false,
+                "second thought [00:00.30]".to_string()
+            ),
+            (
+                GenerationTranscriptBlockKind::ProviderAnswer,
+                false,
+                "line\n[00:02.00]second line".to_string()
+            )
+        ]
+    );
+    assert_eq!(finish_reasons, vec!["STOP".to_string()]);
+    assert_eq!(lyrics.lines.len(), 2);
+    assert_eq!(lyrics.lines[0].text, "first line");
+    server.join().expect("server thread");
 }
 
 #[test]
@@ -891,7 +1051,7 @@ fn batch_runner_emits_live_stream_chunks_and_isolates_single_song_stop() {
         while let Ok(event) = receiver.try_recv() {
             if matches!(
                 event,
-                lyrics_runtime::batch::BatchEvent::TranscriptionStreamChunk { song_id, .. }
+                lyrics_runtime::batch::BatchEvent::PartialLyricsDelta { song_id, .. }
                     if song_id == endless_id
             ) {
                 runner.cancel_song(endless_id);
@@ -903,7 +1063,7 @@ fn batch_runner_emits_live_stream_chunks_and_isolates_single_song_stop() {
         if early_events.iter().any(|event| {
             matches!(
                 event,
-                lyrics_runtime::batch::BatchEvent::TranscriptionStreamChunk { song_id, .. }
+                lyrics_runtime::batch::BatchEvent::PartialLyricsDelta { song_id, .. }
                     if *song_id == endless_id
             )
         }) {
@@ -936,7 +1096,7 @@ fn batch_runner_emits_live_stream_chunks_and_isolates_single_song_stop() {
     }
     assert!(events.iter().any(|event| matches!(
         event,
-        lyrics_runtime::batch::BatchEvent::TranscriptionStreamChunk { song_id, .. }
+        lyrics_runtime::batch::BatchEvent::PartialLyricsDelta { song_id, .. }
             if *song_id == endless_id
     )));
     assert!(events.iter().any(|event| matches!(
@@ -1388,7 +1548,7 @@ fn refinement_request_contains_current_lrc_history_and_new_critique() {
     let mut streamed_chunks = Vec::new();
     let refined = {
         let mut chunk_callback = |event: StreamEvent<'_>| {
-            if let StreamEvent::Content(chunk) = event {
+            if let StreamEvent::PartialLyricsDelta(chunk) = event {
                 streamed_chunks.push(chunk.to_string());
             }
         };
@@ -2634,6 +2794,19 @@ fn openai_reasoning_stream_batch_separates_reasoning_and_reports_diagnostics() {
             stream,
             &json!({
                 "choices": [{
+                    "delta": {
+                        "reasoning_details": [
+                            { "type": "reasoning.summary", "summary": "summary decoy " }
+                        ]
+                    }
+                }]
+            })
+            .to_string(),
+        );
+        write_sse_payload(
+            stream,
+            &json!({
+                "choices": [{
                     "delta": { "reasoning": "thinking [00:00.00] decoy " }
                 }]
             })
@@ -2667,6 +2840,15 @@ fn openai_reasoning_stream_batch_separates_reasoning_and_reports_diagnostics() {
             &json!({
                 "choices": [{
                     "delta": { "content": "[00:01.00]real " }
+                }]
+            })
+            .to_string(),
+        );
+        write_sse_payload(
+            stream,
+            &json!({
+                "choices": [{
+                    "delta": { "reasoning": "reasoning after first answer [00:00.30] decoy" }
                 }]
             })
             .to_string(),
@@ -2726,21 +2908,50 @@ fn openai_reasoning_stream_batch_separates_reasoning_and_reports_diagnostics() {
         })
         .expect("streaming status event");
     assert!(thinking_position < streaming_position);
-    let reasoning_text = events
+    let transcript_blocks = reconstructed_transcript_blocks(&events);
+    assert_eq!(
+        transcript_blocks,
+        vec![
+            (
+                None,
+                GenerationTranscriptBlockKind::ProviderReasoning,
+                true,
+                "summary decoy ".to_string()
+            ),
+            (
+                None,
+                GenerationTranscriptBlockKind::ProviderReasoning,
+                false,
+                "thinking [00:00.00] decoy more reasoning [00:00.10] decoy\ndetails [00:00.20] decoy"
+                    .to_string()
+            ),
+            (
+                None,
+                GenerationTranscriptBlockKind::ProviderAnswer,
+                false,
+                "[00:01.00]real ".to_string()
+            ),
+            (
+                None,
+                GenerationTranscriptBlockKind::ProviderReasoning,
+                false,
+                "reasoning after first answer [00:00.30] decoy".to_string()
+            ),
+            (
+                None,
+                GenerationTranscriptBlockKind::ProviderAnswer,
+                false,
+                "lyric\n[00:02.00]second real".to_string()
+            )
+        ]
+    );
+    assert!(!transcript_blocks
         .iter()
-        .filter_map(|event| match event {
-            BatchEvent::TranscriptionReasoningChunk { chunk, .. } => Some(chunk.as_str()),
-            _ => None,
-        })
-        .collect::<String>();
-    assert!(reasoning_text.contains("thinking [00:00.00] decoy"));
-    assert!(reasoning_text.contains("more reasoning [00:00.10] decoy"));
-    assert!(reasoning_text.contains("details [00:00.20] decoy"));
-    assert!(!reasoning_text.contains("blob"));
+        .any(|(_, _, _, text)| text.contains("blob")));
     let lyrics_text = events
         .iter()
         .filter_map(|event| match event {
-            BatchEvent::TranscriptionStreamChunk { chunk, .. } => Some(chunk.as_str()),
+            BatchEvent::PartialLyricsDelta { chunk, .. } => Some(chunk.as_str()),
             _ => None,
         })
         .collect::<String>();
@@ -2773,6 +2984,87 @@ fn openai_reasoning_stream_batch_separates_reasoning_and_reports_diagnostics() {
     let body = request_body_json(&request);
     assert!(body.get("temperature").is_none());
     server.join().expect("reasoning streaming server");
+}
+
+#[test]
+fn repetitive_answer_text_split_across_irregular_sse_deltas_is_preserved_exactly_once() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_test_audio(temporary.path());
+    let repeated_phrase = "01:00.70 - 00:50.40 =";
+    let answer_chunks = [
+        "01:",
+        "00.70 - 00:50.40 =\n",
+        "01",
+        ":00.70 - 00:50.40",
+        " =\n01:00.70 - 00:50.40 =\n",
+        "[00:01.00]real lyric",
+    ];
+    let (base_url, _requests, server) = start_streaming_mock_server(1, move |_, stream| {
+        write_sse_headers(stream);
+        for chunk in answer_chunks {
+            write_openai_sse_delta(stream, chunk);
+        }
+        write_sse_payload(
+            stream,
+            &json!({
+                "choices": [{
+                    "delta": {},
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string(),
+        );
+        write_sse_payload(stream, "[DONE]");
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = base_url;
+    profile.selected_model_id = "repetition-test".to_string();
+    let item = SongQueueItem::new(
+        audio_path,
+        SongMetadata::unknown_for_path(std::path::Path::new("repetition.wav")),
+    );
+    let runner = BatchRunnerHandle::new();
+    let (sender, receiver) = async_channel::unbounded();
+    assert!(runner.start_generation(
+        vec![item],
+        profile,
+        Some(test_key()),
+        1,
+        temporary.path().join("prepared"),
+        sender,
+    ));
+    let events = collect_batch_events(&receiver);
+    let transcript_blocks = reconstructed_transcript_blocks(&events);
+    assert_eq!(transcript_blocks.len(), 1);
+    assert_eq!(
+        transcript_blocks[0].1,
+        GenerationTranscriptBlockKind::ProviderAnswer
+    );
+    let transcript_text = &transcript_blocks[0].3;
+    assert_eq!(transcript_text.matches(repeated_phrase).count(), 3);
+    assert_eq!(
+        *transcript_text,
+        "01:00.70 - 00:50.40 =\n01:00.70 - 00:50.40 =\n01:00.70 - 00:50.40 =\n[00:01.00]real lyric"
+    );
+    let partial_text = events
+        .iter()
+        .filter_map(|event| match event {
+            BatchEvent::PartialLyricsDelta { chunk, .. } => Some(chunk.as_str()),
+            BatchEvent::PartialLyricsSnapshot { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    assert_eq!(partial_text, *transcript_text);
+    let finished_lyrics = events
+        .iter()
+        .find_map(|event| match event {
+            BatchEvent::TranscriptionFinished { lyrics, .. } => Some(lyrics),
+            _ => None,
+        })
+        .expect("finished lyrics event");
+    assert_eq!(finished_lyrics.lines.len(), 1);
+    assert_eq!(finished_lyrics.lines[0].text, "real lyric");
+    server.join().expect("repetition streaming server");
 }
 
 #[test]
@@ -2821,8 +3113,13 @@ fn gemini_thought_parts_are_separated_and_default_sampling_is_used() {
     let mut finish_reasons = Vec::new();
     let lyrics = {
         let mut event_callback = |event: StreamEvent<'_>| match event {
-            StreamEvent::Reasoning(chunk) => reasoning.push_str(chunk),
-            StreamEvent::Content(chunk) => content.push_str(chunk),
+            StreamEvent::TranscriptChunk { kind, text, .. } => {
+                if kind == GenerationTranscriptBlockKind::ProviderReasoning {
+                    reasoning.push_str(text);
+                }
+            }
+            StreamEvent::PartialLyricsDelta(chunk) => content.push_str(chunk),
+            StreamEvent::PartialLyricsSnapshot(_) => {}
             StreamEvent::FinishReason(reason) => finish_reasons.push(reason.to_string()),
             StreamEvent::ChunkProgress { .. } => {}
         };
@@ -3358,6 +3655,58 @@ fn chunked_auto_alignment_requests_windows_stitches_overlap_and_reports_progress
         .lines
         .iter()
         .all(|line| line.start_milliseconds <= 130_000));
+    let transcript_blocks = reconstructed_transcript_blocks(&events);
+    assert_eq!(
+        transcript_blocks,
+        vec![
+            (
+                Some(0),
+                GenerationTranscriptBlockKind::ProviderAnswer,
+                false,
+                "[00:10.00]chunk one unique\n[00:12.00]chunk one unique\n[00:48.00]shared boundary line"
+                    .to_string()
+            ),
+            (
+                Some(1),
+                GenerationTranscriptBlockKind::ProviderAnswer,
+                false,
+                "[00:02.20]shared boundary line\n[00:10.00]middle lyric\n[00:53.50]shared end boundary"
+                    .to_string()
+            ),
+            (
+                Some(2),
+                GenerationTranscriptBlockKind::ProviderAnswer,
+                false,
+                "[00:03.40]shared end boundary\n[00:20.00]final lyric".to_string()
+            )
+        ]
+    );
+    assert!(!transcript_blocks
+        .iter()
+        .any(|(_, _, _, text)| text.contains("[01:39.50]") || text.contains("[01:56.00]")));
+    let partial_snapshots = events
+        .iter()
+        .filter_map(|event| match event {
+            BatchEvent::PartialLyricsSnapshot { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(partial_snapshots.len(), 3);
+    for snapshot in &partial_snapshots {
+        let snapshot_lyrics =
+            parse_lrc(snapshot).expect("completed chunk snapshot must be valid LRC");
+        assert!(snapshot_lyrics
+            .lines
+            .windows(2)
+            .all(|pair| pair[0].start_milliseconds < pair[1].start_milliseconds));
+        assert!(!snapshot.contains("[00:53.50]shared end boundary"));
+    }
+    let final_snapshot = partial_snapshots.last().expect("final stitched snapshot");
+    assert_eq!(final_snapshot.matches("shared end boundary").count(), 1);
+    assert!(final_snapshot.contains("[01:39.50]shared end boundary"));
+    assert!(events
+        .iter()
+        .all(|event| !matches!(event, BatchEvent::PartialLyricsDelta { .. })));
     assert_eq!(finished_lyrics.lines[0].end_milliseconds, Some(12_000));
     assert_eq!(finished_lyrics.lines[2].end_milliseconds, Some(56_000));
     assert_eq!(finished_lyrics.lines[4].end_milliseconds, Some(116_000));
@@ -3392,15 +3741,32 @@ fn chunked_auto_alignment_requests_windows_stitches_overlap_and_reports_progress
         assert!(prompt.contains("Emit timestamps relative to the start of THIS audio clip"));
         assert!(prompt.contains("AUDIO TIMING ANCHORS (REFERENCE ONLY)"));
     }
-    assert!(!prompts[0].contains("PRIOR CONTEXT — ALREADY TRANSCRIBED"));
-    assert!(prompts[1].contains("PRIOR CONTEXT — ALREADY TRANSCRIBED"));
-    assert!(prompts[1].contains("chunk one unique"));
-    assert!(prompts[2].contains("PRIOR CONTEXT — ALREADY TRANSCRIBED"));
-    assert!(prompts[2].contains("middle lyric"));
     let payload_durations = recorded_requests
         .iter()
         .map(|request| wav_duration_milliseconds(&openai_audio_bytes_from_request(request)))
         .collect::<Vec<_>>();
+    assert!(!prompts[0].contains("PRIOR LYRIC WORDS — ALREADY TRANSCRIBED"));
+    assert!(prompts[1].contains("PRIOR LYRIC WORDS — ALREADY TRANSCRIBED"));
+    assert!(prompts[1].contains("chunk one unique"));
+    assert!(prompts[2].contains("PRIOR LYRIC WORDS — ALREADY TRANSCRIBED"));
+    assert!(prompts[2].contains("middle lyric"));
+    for (index, prompt) in prompts.iter().enumerate() {
+        let anchors_section = prompt
+            .split("AUDIO TIMING ANCHORS (REFERENCE ONLY):")
+            .nth(1)
+            .and_then(|section| section.split("\n\n").next())
+            .expect("localized anchors section");
+        assert!(prompt_clock_positions(anchors_section)
+            .iter()
+            .all(|position| *position <= payload_durations[index]));
+        if index > 0 {
+            let prior_section = prompt
+                .split("PRIOR LYRIC WORDS — ALREADY TRANSCRIBED (REFERENCE ONLY):")
+                .nth(1)
+                .expect("prior lyric words section");
+            assert!(prompt_clock_positions(prior_section).is_empty());
+        }
+    }
     assert!((45_000..=65_000).contains(&payload_durations[0]));
     assert!((45_000..=65_000).contains(&payload_durations[1]));
     assert!((25_000..=45_000).contains(&payload_durations[2]));
@@ -3431,12 +3797,14 @@ fn chunked_generation_cancellation_stops_before_later_chunks() {
         } else {
             3usize
         };
-        let _ = seen_sender.send(chunk_index);
         write_sse_headers(stream);
         if chunk_index == 1 {
+            let _ = seen_sender.send(chunk_index);
             write_openai_sse_delta(stream, "[00:10.00]first chunk lyric");
             write_sse_payload(stream, "[DONE]");
         } else {
+            write_openai_sse_delta(stream, "[00:01.00]unfinished clip lyric");
+            let _ = seen_sender.send(chunk_index);
             std::thread::sleep(std::time::Duration::from_millis(1_500));
         }
     });
@@ -3471,8 +3839,31 @@ fn chunked_generation_cancellation_stops_before_later_chunks() {
             .expect("second chunk request seen"),
         2
     );
+    let mut events = Vec::new();
+    let mut second_clip_streaming_seen = false;
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < wait_deadline && !second_clip_streaming_seen {
+        while let Ok(event) = receiver.try_recv() {
+            second_clip_streaming_seen = matches!(
+                &event,
+                BatchEvent::JobStatus {
+                    status: SongQueueStatus::StreamingLyrics,
+                    message,
+                    ..
+                } if message.contains("Chunk 2/3")
+            );
+            events.push(event);
+            if second_clip_streaming_seen {
+                break;
+            }
+        }
+        if !second_clip_streaming_seen {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    assert!(second_clip_streaming_seen);
     runner.cancel_song(song_id);
-    let events = collect_batch_events(&receiver);
+    events.extend(collect_batch_events(&receiver));
     assert!(events.iter().any(|event| matches!(
         event,
         BatchEvent::JobStatus {
@@ -3483,12 +3874,189 @@ fn chunked_generation_cancellation_stops_before_later_chunks() {
     assert!(!events
         .iter()
         .any(|event| matches!(event, BatchEvent::TranscriptionFinished { .. })));
+    let transcript_blocks = reconstructed_transcript_blocks(&events);
+    assert_eq!(
+        transcript_blocks,
+        vec![
+            (
+                Some(0),
+                GenerationTranscriptBlockKind::ProviderAnswer,
+                false,
+                "[00:10.00]first chunk lyric".to_string()
+            ),
+            (
+                Some(1),
+                GenerationTranscriptBlockKind::ProviderAnswer,
+                false,
+                "[00:01.00]unfinished clip lyric".to_string()
+            )
+        ]
+    );
+    let unfinished_position = events
+        .iter()
+        .position(|event| matches!(
+            event,
+            BatchEvent::GenerationTranscriptChunk { chunk, .. } if chunk.contains("unfinished clip lyric")
+        ))
+        .expect("buffered unfinished chunk text event");
+    let cancelled_position = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                BatchEvent::JobStatus {
+                    status: SongQueueStatus::Cancelled,
+                    ..
+                }
+            )
+        })
+        .expect("cancelled status event");
+    assert!(unfinished_position < cancelled_position);
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        BatchEvent::GenerationTranscriptChunk {
+            clip_index: Some(2),
+            ..
+        }
+    )));
+    assert!(events
+        .iter()
+        .all(|event| !matches!(event, BatchEvent::PartialLyricsDelta { .. })));
+    let partial_snapshots = events
+        .iter()
+        .filter_map(|event| match event {
+            BatchEvent::PartialLyricsSnapshot { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(partial_snapshots, vec!["[00:10.00]first chunk lyric\n"]);
+    parse_lrc(partial_snapshots[0]).expect("salvageable completed clip snapshot");
+    assert!(!partial_snapshots
+        .iter()
+        .any(|snapshot| snapshot.contains("unfinished clip lyric")));
     let mut request_count = 0usize;
     while requests.try_recv().is_ok() {
         request_count += 1;
     }
     assert_eq!(request_count, 2);
     server.join().expect("chunked cancellation server");
+}
+
+#[test]
+fn chunked_generation_failure_flushes_buffered_clip_text_and_preserves_completed_snapshot() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_deterministic_wav(
+        temporary.path(),
+        "chunked-failure.wav",
+        130_000,
+        &[
+            (0, 47_000, 880.0),
+            (53_000, 95_000, 760.0),
+            (105_000, 130_000, 660.0),
+        ],
+    );
+    let (base_url, requests, server) = start_streaming_mock_server(2, move |request, stream| {
+        let prompt = openai_user_prompt_from_request(request);
+        write_sse_headers(stream);
+        if prompt.contains("Window 1/3") {
+            write_openai_sse_delta(stream, "[00:10.00]first chunk lyric");
+            write_sse_payload(stream, "[DONE]");
+        } else {
+            write_openai_sse_delta(stream, "[00:01.00]partially streamed failure lyric");
+            write_sse_payload(
+                stream,
+                &json!({
+                    "error": { "message": "provider exploded mid-stream" }
+                })
+                .to_string(),
+            );
+        }
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = base_url;
+    profile.selected_model_id = "chunked-failure-test".to_string();
+    let mut item = SongQueueItem::new(
+        audio_path,
+        SongMetadata::unknown_for_path(std::path::Path::new("chunked-failure.wav")),
+    );
+    item.generation_hints.timestamp_alignment_mode = TimestampAlignmentMode::ChunkedWindows;
+    let runner = BatchRunnerHandle::new();
+    let (sender, receiver) = async_channel::unbounded();
+    assert!(runner.start_generation(
+        vec![item],
+        profile,
+        Some(test_key()),
+        1,
+        temporary.path().join("prepared"),
+        sender,
+    ));
+    let events = collect_batch_events(&receiver);
+    let transcript_blocks = reconstructed_transcript_blocks(&events);
+    assert_eq!(
+        transcript_blocks,
+        vec![
+            (
+                Some(0),
+                GenerationTranscriptBlockKind::ProviderAnswer,
+                false,
+                "[00:10.00]first chunk lyric".to_string()
+            ),
+            (
+                Some(1),
+                GenerationTranscriptBlockKind::ProviderAnswer,
+                false,
+                "[00:01.00]partially streamed failure lyric".to_string()
+            )
+        ]
+    );
+    let partial_position = events
+        .iter()
+        .position(|event| matches!(
+            event,
+            BatchEvent::GenerationTranscriptChunk { chunk, .. } if chunk.contains("partially streamed failure lyric")
+        ))
+        .expect("buffered failure chunk text event");
+    let failed_position = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                BatchEvent::JobStatus {
+                    status: SongQueueStatus::Failed(_),
+                    ..
+                }
+            )
+        })
+        .expect("failed status event");
+    assert!(partial_position < failed_position);
+    let failure_message = events
+        .iter()
+        .find_map(|event| match event {
+            BatchEvent::JobStatus {
+                status: SongQueueStatus::Failed(message),
+                ..
+            } => Some(message.as_str()),
+            _ => None,
+        })
+        .expect("failure message");
+    assert!(failure_message.contains("provider exploded mid-stream"));
+    let partial_snapshots = events
+        .iter()
+        .filter_map(|event| match event {
+            BatchEvent::PartialLyricsSnapshot { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(partial_snapshots, vec!["[00:10.00]first chunk lyric\n"]);
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, BatchEvent::TranscriptionFinished { .. })));
+    let mut request_count = 0usize;
+    while requests.try_recv().is_ok() {
+        request_count += 1;
+    }
+    assert_eq!(request_count, 2);
+    server.join().expect("chunked failure server");
 }
 
 #[test]
@@ -3538,6 +4106,84 @@ fn chunked_generation_tolerates_empty_instrumental_chunks() {
     assert_eq!(finished_lyrics.lines[0].text, "only vocal lyric");
     assert_eq!(finished_lyrics.lines[0].start_milliseconds, 10_000);
     server.join().expect("instrumental chunk server");
+}
+
+#[test]
+fn chunked_generation_preserves_non_lrc_clip_text_without_stitching_it() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let audio_path = write_deterministic_wav(
+        temporary.path(),
+        "non-lrc-chunk.wav",
+        65_000,
+        &[(0, 47_000, 880.0), (53_000, 65_000, 660.0)],
+    );
+    let (base_url, _requests, server) = start_streaming_mock_server(2, move |request, stream| {
+        let prompt = openai_user_prompt_from_request(request);
+        write_sse_headers(stream);
+        if prompt.contains("Window 1/2") {
+            write_openai_sse_delta(stream, "[00:10.00]vocal lyric");
+        } else {
+            write_openai_sse_delta(stream, "Instrumental passage with no sung words.");
+        }
+        write_sse_payload(stream, "[DONE]");
+    });
+    let mut profile = ApiProviderProfile::new(ApiProviderPreset::CustomOpenAiChatAudio);
+    profile.base_url = base_url;
+    profile.selected_model_id = "non-lrc-chunk-test".to_string();
+    let mut item = SongQueueItem::new(
+        audio_path,
+        SongMetadata::unknown_for_path(std::path::Path::new("non-lrc-chunk.wav")),
+    );
+    item.generation_hints.timestamp_alignment_mode = TimestampAlignmentMode::ChunkedWindows;
+    let runner = BatchRunnerHandle::new();
+    let (sender, receiver) = async_channel::unbounded();
+    assert!(runner.start_generation(
+        vec![item],
+        profile,
+        Some(test_key()),
+        1,
+        temporary.path().join("prepared"),
+        sender,
+    ));
+    let events = collect_batch_events(&receiver);
+    let transcript_blocks = reconstructed_transcript_blocks(&events);
+    assert_eq!(
+        transcript_blocks,
+        vec![
+            (
+                Some(0),
+                GenerationTranscriptBlockKind::ProviderAnswer,
+                false,
+                "[00:10.00]vocal lyric".to_string()
+            ),
+            (
+                Some(1),
+                GenerationTranscriptBlockKind::ProviderAnswer,
+                false,
+                "Instrumental passage with no sung words.".to_string()
+            )
+        ]
+    );
+    let partial_snapshots = events
+        .iter()
+        .filter_map(|event| match event {
+            BatchEvent::PartialLyricsSnapshot { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(partial_snapshots.len(), 1);
+    assert!(!partial_snapshots[0].contains("Instrumental passage"));
+    parse_lrc(partial_snapshots[0]).expect("snapshot remains valid LRC");
+    let finished_lyrics = events
+        .iter()
+        .find_map(|event| match event {
+            BatchEvent::TranscriptionFinished { lyrics, .. } => Some(lyrics),
+            _ => None,
+        })
+        .expect("non-LRC chunk transcription finished");
+    assert_eq!(finished_lyrics.lines.len(), 1);
+    assert_eq!(finished_lyrics.lines[0].text, "vocal lyric");
+    server.join().expect("non-LRC chunk server");
 }
 
 #[test]
@@ -3780,6 +4426,59 @@ fn collect_batch_events(receiver: &async_channel::Receiver<BatchEvent>) -> Vec<B
         }
     }
     events
+}
+
+fn prompt_clock_positions(text: &str) -> Vec<u64> {
+    text.match_indices('[')
+        .flat_map(|(start, _)| {
+            let Some(end) = text[start..].find(']').map(|end| end + start) else {
+                return Vec::new();
+            };
+            text[start + 1..end]
+                .split('–')
+                .filter_map(|clock| {
+                    let (minutes, seconds) = clock.split_once(':')?;
+                    let minutes = minutes.parse::<u64>().ok()?;
+                    let (whole_seconds, centiseconds) = seconds.split_once('.')?;
+                    Some(
+                        minutes * 60_000
+                            + whole_seconds.parse::<u64>().ok()? * 1_000
+                            + centiseconds.parse::<u64>().ok()? * 10,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn reconstructed_transcript_blocks(
+    events: &[BatchEvent],
+) -> Vec<(Option<usize>, GenerationTranscriptBlockKind, bool, String)> {
+    let mut blocks: Vec<(Option<usize>, GenerationTranscriptBlockKind, bool, String)> = Vec::new();
+    for event in events {
+        let BatchEvent::GenerationTranscriptChunk {
+            clip_index,
+            kind,
+            reasoning_summary,
+            chunk,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if let Some((last_clip_index, last_kind, last_reasoning_summary, text)) = blocks.last_mut()
+        {
+            if *last_clip_index == *clip_index
+                && *last_kind == *kind
+                && *last_reasoning_summary == *reasoning_summary
+            {
+                text.push_str(chunk);
+                continue;
+            }
+        }
+        blocks.push((*clip_index, *kind, *reasoning_summary, chunk.clone()));
+    }
+    blocks
 }
 
 fn wav_sample_rate(bytes: &[u8]) -> u32 {

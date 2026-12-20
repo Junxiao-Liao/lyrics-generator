@@ -27,7 +27,7 @@ impl LyricsGeneratorApp {
                     detail.push_str(&format!(" · {}", self.text("has-tags")));
                 }
                 div()
-                    .id(("import-song-row", song_id.as_u128() as u64))
+                    .id(format!("import-song-row-{song_id}"))
                     .p_3()
                     .rounded(px(8.0))
                     .border_1()
@@ -71,85 +71,93 @@ impl LyricsGeneratorApp {
             .overflow_hidden()
             .child(
                 div()
-                    .id("import-dropzone")
-                    .m_4()
-                    .when(compact, |element| element.h(px(104.0)))
-                    .when(!compact, |element| element.min_h(px(280.0)))
-                    .flex_shrink(0.0)
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .rounded(px(12.0))
-                    .border_2()
-                    .border_color(theme.border_default)
-                    .bg(theme.panel)
-                    .cursor_pointer()
-                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                        style
-                            .border_color(theme.accent_primary)
-                            .bg(theme.accent_subtle)
-                    })
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                        this.add_dropped_paths(paths.paths().to_vec(), cx);
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_file_picker(cx)))
-                    .child(section_title(theme, self.text("drop-songs-here")))
-                    .child(caption_text(
-                        theme,
-                        "MP3 · FLAC · WAV · M4A · OGG · OPUS · AAC · AIFF",
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .justify_center()
-                            .gap_2()
-                            .child(button_with_handler(
-                                theme,
-                                self.text("add-songs"),
-                                ButtonTone::Primary,
-                                true,
-                                cx.listener(|this, _, _, cx| this.open_file_picker(cx)),
-                            ))
-                            .child(button_with_handler(
-                                theme,
-                                self.text("add-folder"),
-                                ButtonTone::Secondary,
-                                true,
-                                cx.listener(|this, _, _, cx| this.open_folder_picker(cx)),
-                            ))
-                            .child(button_with_handler(
-                                theme,
-                                self.text("clear-queue"),
-                                ButtonTone::Ghost,
-                                compact,
-                                cx.listener(|this, _, _, cx| this.clear_all_songs(cx)),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .id("imported-songs-scroll")
+                    .id("import-content-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px_4()
-                    .pb_4()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .when(rows.is_empty(), |element| {
-                        element.child(
-                            div()
-                                .p_4()
-                                .rounded(px(8.0))
-                                .bg(theme.panel)
-                                .child(caption_text(theme, self.text("empty-workspace-body"))),
-                        )
-                    })
-                    .children(rows),
+                    .child(
+                        div()
+                            .id("import-dropzone")
+                            .m_4()
+                            .min_h(px(theme.scaled_control_height(if compact {
+                                132.0
+                            } else {
+                                280.0
+                            })))
+                            .flex_shrink(0.0)
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(theme.scaled_control_height(12.0)))
+                            .px(px(theme.scaled_control_height(18.0)))
+                            .py(px(theme.scaled_control_height(16.0)))
+                            .rounded(px(12.0))
+                            .border_2()
+                            .border_color(theme.border_default)
+                            .bg(theme.panel)
+                            .cursor_pointer()
+                            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                                style
+                                    .border_color(theme.accent_primary)
+                                    .bg(theme.accent_subtle)
+                            })
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                                this.add_dropped_paths(paths.paths().to_vec(), cx);
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_file_picker(cx)))
+                            .child(section_title(theme, self.text("drop-songs-here")))
+                            .child(caption_text(
+                                theme,
+                                "MP3 · FLAC · WAV · M4A · OGG · OPUS · AAC · AIFF",
+                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .justify_center()
+                                    .gap_2()
+                                    .child(button_with_handler(
+                                        theme,
+                                        self.text("add-songs"),
+                                        ButtonTone::Primary,
+                                        true,
+                                        cx.listener(|this, _, _, cx| this.open_file_picker(cx)),
+                                    ))
+                                    .child(button_with_handler(
+                                        theme,
+                                        self.text("add-folder"),
+                                        ButtonTone::Secondary,
+                                        true,
+                                        cx.listener(|this, _, _, cx| this.open_folder_picker(cx)),
+                                    ))
+                                    .child(button_with_handler(
+                                        theme,
+                                        self.text("clear-queue"),
+                                        ButtonTone::Ghost,
+                                        compact,
+                                        cx.listener(|this, _, _, cx| this.clear_all_songs(cx)),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_4()
+                            .pb_4()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .when(rows.is_empty(), |element| {
+                                element.child(
+                                    div().p_4().rounded(px(8.0)).bg(theme.panel).child(
+                                        caption_text(theme, self.text("empty-workspace-body")),
+                                    ),
+                                )
+                            })
+                            .children(rows),
+                    ),
             )
             .child(
                 div()

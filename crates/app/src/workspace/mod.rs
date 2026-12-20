@@ -18,10 +18,17 @@ pub(crate) enum WorkspaceStep {
 }
 
 impl LyricsGeneratorApp {
-    pub(crate) fn workspace_view(&mut self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn workspace_view(
+        &mut self,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let content = match self.workspace_step {
             WorkspaceStep::Import => self.import_step_view(theme, cx),
-            WorkspaceStep::Generate => self.generate_step_view(theme, cx),
+            WorkspaceStep::Generate => {
+                self.generate_step_view(theme, window.viewport_size().width <= px(900.0), cx)
+            }
             WorkspaceStep::Adjust => self.adjust_step_view(theme, cx),
             WorkspaceStep::Export => self.export_step_view(theme, cx),
         };

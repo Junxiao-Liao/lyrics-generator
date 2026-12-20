@@ -12,13 +12,31 @@ use gpui::{
 use lyrics_core::song_queue::SongQueueStatus;
 use lyrics_core::synced_lyrics::{format_lrc_timestamp, validate_synced_lyrics, SyncedLyricLine};
 
+struct AdjustSongViewState {
+    id: uuid::Uuid,
+    file_name: String,
+    duration_milliseconds: Option<u64>,
+    undo_available: bool,
+    redo_available: bool,
+}
+
+fn adjust_song_view_state(song: &lyrics_core::song_queue::SongQueueItem) -> AdjustSongViewState {
+    AdjustSongViewState {
+        id: song.id,
+        file_name: song.file_name.clone(),
+        duration_milliseconds: song.metadata.duration_milliseconds,
+        undo_available: !song.undo_history.is_empty(),
+        redo_available: !song.redo_history.is_empty(),
+    }
+}
+
 impl LyricsGeneratorApp {
     pub(crate) fn adjust_step_view(&mut self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let songs_with_lyrics = self
             .songs
             .iter()
             .filter(|song| song.editable_lyrics().is_some())
-            .cloned()
+            .map(|song| (song.id, song_display_name(song)))
             .collect::<Vec<_>>();
         if songs_with_lyrics.is_empty() {
             return div()
@@ -33,8 +51,8 @@ impl LyricsGeneratorApp {
             .selected_song()
             .is_none_or(|song| song.editable_lyrics().is_none())
         {
-            if let Some(song) = songs_with_lyrics.first() {
-                self.select_song(song.id, cx);
+            if let Some((song_id, _)) = songs_with_lyrics.first() {
+                self.select_song(*song_id, cx);
             }
         }
         let current_position = self
@@ -42,17 +60,17 @@ impl LyricsGeneratorApp {
             .and_then(|selected| {
                 songs_with_lyrics
                     .iter()
-                    .position(|song| song.id == selected.id)
+                    .position(|(song_id, _)| *song_id == selected.id)
                     .map(|position| position + 1)
             })
             .unwrap_or(1);
         let pills = songs_with_lyrics
             .iter()
-            .map(|song| {
-                let song_id = song.id;
+            .map(|(song_id, display_name)| {
+                let song_id = *song_id;
                 chip_with_handler(
                     theme,
-                    truncate_middle_for_width(&song_display_name(song), 26),
+                    truncate_middle_for_width(display_name, 26),
                     self.selected_song_id == Some(song_id),
                     cx.listener(move |this, _, _, cx| this.select_song(song_id, cx)),
                 )
@@ -115,7 +133,7 @@ impl LyricsGeneratorApp {
     }
 
     fn adjust_song_header(&mut self, theme: Theme, _cx: &mut Context<Self>) -> AnyElement {
-        let Some(song) = self.selected_song().cloned() else {
+        let Some(song) = self.selected_song() else {
             return div().h(px(0.0)).into_any_element();
         };
         let status_color = match &song.status {
@@ -145,7 +163,7 @@ impl LyricsGeneratorApp {
                     .overflow_hidden()
                     .child(body_text(
                         theme,
-                        truncate_middle_for_width(&song_display_name(&song), 54),
+                        truncate_middle_for_width(&song_display_name(song), 54),
                     ))
                     .child(caption_text(
                         theme,
@@ -168,9 +186,8 @@ impl LyricsGeneratorApp {
     }
 
     fn playback_bar(&mut self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let song = self.selected_song().cloned();
+        let song = self.selected_song();
         let duration = song
-            .as_ref()
             .and_then(|song| song.metadata.duration_milliseconds)
             .unwrap_or_else(|| {
                 self.playback
@@ -188,7 +205,6 @@ impl LyricsGeneratorApp {
         };
         let song_selected = song.is_some();
         let editable_lyrics_available = song
-            .as_ref()
             .map(|song| song.generated_lyrics.is_some() || song.existing_embedded_lyrics.is_some())
             .unwrap_or(false);
         div()
@@ -500,7 +516,10 @@ impl LyricsGeneratorApp {
     }
 
     fn lyrics_editor_panel(&mut self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(song) = self.selected_song().cloned() else {
+        let Some((song, lyrics)) = self
+            .selected_song()
+            .map(|song| (adjust_song_view_state(song), song.editable_lyrics()))
+        else {
             return div()
                 .flex_1()
                 .flex()
@@ -509,11 +528,6 @@ impl LyricsGeneratorApp {
                 .child(caption_text(theme, self.text("no-song-selected")))
                 .into_any_element();
         };
-        let lyrics = song.generated_lyrics.clone().or_else(|| {
-            song.existing_embedded_lyrics
-                .as_deref()
-                .and_then(|text| lyrics_core::synced_lyrics::parse_lrc(text).ok())
-        });
         let Some(lyrics) = lyrics else {
             return div()
                 .flex_1()
@@ -523,7 +537,7 @@ impl LyricsGeneratorApp {
                 .child(caption_text(theme, self.text("lyrics-empty-hint")))
                 .into_any_element();
         };
-        let validation = validate_synced_lyrics(&lyrics, song.metadata.duration_milliseconds);
+        let validation = validate_synced_lyrics(&lyrics, song.duration_milliseconds);
         let line_rows = lyrics
             .lines
             .iter()
@@ -596,7 +610,7 @@ impl LyricsGeneratorApp {
         &mut self,
         theme: Theme,
         cx: &mut Context<Self>,
-        song: &lyrics_core::song_queue::SongQueueItem,
+        song: &AdjustSongViewState,
         lyrics: &lyrics_core::synced_lyrics::SyncedLyrics,
     ) -> AnyElement {
         div()
@@ -665,14 +679,14 @@ impl LyricsGeneratorApp {
                 theme,
                 self.text("undo"),
                 ButtonTone::Ghost,
-                !song.undo_history.is_empty(),
+                song.undo_available,
                 cx.listener(|this, _, _, cx| this.undo_lyric_change(cx)),
             ))
             .child(button_with_handler(
                 theme,
                 self.text("redo"),
                 ButtonTone::Ghost,
-                !song.redo_history.is_empty(),
+                song.redo_available,
                 cx.listener(|this, _, _, cx| this.redo_lyric_change(cx)),
             ))
             .child(button_with_handler(
@@ -801,7 +815,7 @@ impl LyricsGeneratorApp {
         &mut self,
         theme: Theme,
         cx: &mut Context<Self>,
-        song: &lyrics_core::song_queue::SongQueueItem,
+        song: &AdjustSongViewState,
         lyrics: &lyrics_core::synced_lyrics::SyncedLyrics,
         line_index: usize,
         line: &SyncedLyricLine,
@@ -816,7 +830,7 @@ impl LyricsGeneratorApp {
                     .get(line_index + 1)
                     .map(|next| next.start_milliseconds)
             })
-            .or(song.metadata.duration_milliseconds);
+            .or(song.duration_milliseconds);
         let line_start_milliseconds = line.start_milliseconds;
         let active = self.playback_song_id == Some(song.id)
             && self.playback_position_milliseconds >= line.start_milliseconds
@@ -904,7 +918,7 @@ impl LyricsGeneratorApp {
             .unwrap_or_default();
         let streamed_refinement = self
             .selected_song()
-            .map(|song| song.streamed_output.clone())
+            .map(|song| song.refinement_streamed_output.clone())
             .unwrap_or_default();
         div()
             .w(px(300.0))

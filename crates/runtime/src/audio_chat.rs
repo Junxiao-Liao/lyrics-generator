@@ -9,7 +9,9 @@ use crate::http::{
 use crate::prompts::{
     refinement_user_prompt, transcription_system_prompt, transcription_user_prompt,
 };
-use crate::sse_stream::{consume_streaming_json_response, StreamCompletion, StreamDelta};
+use crate::sse_stream::{
+    consume_streaming_json_response, StreamCompletion, StreamDelta, StreamTextPart,
+};
 use anyhow::{Context, Result};
 use base64::Engine;
 use lyrics_audio::audio_preparation::PreparedAudio;
@@ -167,9 +169,14 @@ fn extract_openai_stream_delta(response: &Value) -> Result<StreamDelta> {
                 .and_then(|message| message.get("content"))
                 .and_then(extract_content_text)
         });
-    let reasoning = delta
-        .and_then(extract_reasoning_text)
-        .or_else(|| message.and_then(extract_reasoning_text));
+    let mut parts = delta
+        .map(extract_reasoning_parts)
+        .filter(|parts| !parts.is_empty())
+        .or_else(|| message.map(extract_reasoning_parts))
+        .unwrap_or_default();
+    if let Some(content) = content.filter(|content| !content.is_empty()) {
+        parts.push(StreamTextPart::Answer(content));
+    }
     let finish_reason = choice
         .get("finish_reason")
         .and_then(Value::as_str)
@@ -177,8 +184,7 @@ fn extract_openai_stream_delta(response: &Value) -> Result<StreamDelta> {
         .filter(|reason| !reason.is_empty())
         .map(ToOwned::to_owned);
     Ok(StreamDelta {
-        reasoning,
-        content,
+        parts,
         finish_reason,
     })
 }
@@ -196,51 +202,82 @@ fn extract_openai_complete_message(response: &Value) -> Result<StreamCompletion>
         .get("content")
         .and_then(extract_content_text)
         .unwrap_or_default();
-    let reasoning = extract_reasoning_text(message).unwrap_or_default();
+    let reasoning_parts = extract_reasoning_parts(message);
+    let reasoning = reasoning_parts
+        .iter()
+        .map(|part| part.text())
+        .collect::<String>();
     if content.trim().is_empty() && reasoning.trim().is_empty() {
         return Err(anyhow::anyhow!(
             "audio chat response message had an unsupported content shape"
         ));
     }
-    Ok(StreamCompletion {
-        reasoning,
-        content,
+    let mut completion = StreamCompletion {
         finish_reason: choice
             .get("finish_reason")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|reason| !reason.is_empty())
             .map(ToOwned::to_owned),
-    })
+        ..StreamCompletion::default()
+    };
+    for part in reasoning_parts {
+        completion.push_part(part);
+    }
+    if !content.is_empty() {
+        completion.push_part(StreamTextPart::Answer(content));
+    }
+    Ok(completion)
 }
 
-fn extract_reasoning_text(container: &Value) -> Option<String> {
+fn extract_reasoning_parts(container: &Value) -> Vec<StreamTextPart> {
     for key in ["reasoning", "reasoning_content"] {
         if let Some(text) = container
             .get(key)
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
         {
-            return Some(text.to_string());
+            return vec![StreamTextPart::Reasoning {
+                text: text.to_string(),
+                summary: false,
+            }];
         }
     }
-    let details = container.get("reasoning_details")?.as_array()?;
-    let text = details
+    let Some(details) = container.get("reasoning_details").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    details
         .iter()
         .filter_map(|detail| {
             let detail_type = detail.get("type").and_then(Value::as_str);
             match detail_type {
-                Some("reasoning.text") => detail.get("text").and_then(Value::as_str),
-                Some("reasoning.summary") => detail.get("summary").and_then(Value::as_str),
+                Some("reasoning.text") => detail
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(|text| (text, false)),
+                Some("reasoning.summary") => detail
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(|text| (text, true)),
                 Some(_) => None,
                 None => detail
                     .get("text")
                     .and_then(Value::as_str)
-                    .or_else(|| detail.get("summary").and_then(Value::as_str)),
+                    .map(|text| (text, false))
+                    .or_else(|| {
+                        detail
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .map(|text| (text, true))
+                    }),
             }
         })
-        .collect::<String>();
-    (!text.is_empty()).then_some(text)
+        .filter(|(text, _)| !text.is_empty())
+        .map(|(text, summary)| StreamTextPart::Reasoning {
+            text: text.to_string(),
+            summary,
+        })
+        .collect()
 }
 
 fn extract_content_text(content: &Value) -> Option<String> {

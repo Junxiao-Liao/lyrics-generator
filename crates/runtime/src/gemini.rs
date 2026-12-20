@@ -8,7 +8,9 @@ use crate::http::{
     run_streaming_future, streaming_client, validate_endpoint_security,
 };
 use crate::prompts::{refinement_prompt, transcription_prompt};
-use crate::sse_stream::{consume_streaming_json_response, StreamCompletion, StreamDelta};
+use crate::sse_stream::{
+    consume_streaming_json_response, StreamCompletion, StreamDelta, StreamTextPart,
+};
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use lyrics_audio::audio_preparation::{PreparedAudio, DEFAULT_INLINE_LIMIT_BYTES};
@@ -172,11 +174,8 @@ fn extract_gemini_completion(response: &Value) -> Result<StreamCompletion> {
 
 fn merge_gemini_object(response: &Value, completion: &mut StreamCompletion) {
     let delta = extract_gemini_object_delta(response);
-    if let Some(reasoning) = delta.reasoning {
-        completion.reasoning.push_str(&reasoning);
-    }
-    if let Some(content) = delta.content {
-        completion.content.push_str(&content);
+    for part in delta.parts {
+        completion.push_part(part);
     }
     if delta.finish_reason.is_some() {
         completion.finish_reason = delta.finish_reason;
@@ -191,27 +190,32 @@ fn extract_gemini_object_delta(response: &Value) -> StreamDelta {
     else {
         return StreamDelta::default();
     };
-    let mut reasoning = String::new();
-    let mut content = String::new();
-    if let Some(parts) = candidate
+    let mut parts = Vec::new();
+    if let Some(response_parts) = candidate
         .get("content")
         .and_then(|content| content.get("parts"))
         .and_then(Value::as_array)
     {
-        for part in parts {
-            let Some(text) = part.get("text").and_then(Value::as_str) else {
+        for part in response_parts {
+            let Some(text) = part
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+            else {
                 continue;
             };
             if part.get("thought").and_then(Value::as_bool) == Some(true) {
-                reasoning.push_str(text);
+                parts.push(StreamTextPart::Reasoning {
+                    text: text.to_string(),
+                    summary: false,
+                });
             } else {
-                content.push_str(text);
+                parts.push(StreamTextPart::Answer(text.to_string()));
             }
         }
     }
     StreamDelta {
-        reasoning: (!reasoning.is_empty()).then_some(reasoning),
-        content: (!content.is_empty()).then_some(content),
+        parts,
         finish_reason: candidate
             .get("finishReason")
             .and_then(Value::as_str)

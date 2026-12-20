@@ -12,8 +12,8 @@ use lyrics_audio::audio_preparation::{
 use lyrics_audio::lyric_embedding::{export_song_lyrics, LyricExportResult};
 use lyrics_core::api_provider::ApiProviderProfile;
 use lyrics_core::song_queue::{
-    resolve_use_chunked_windows, ExportPreferences, GenerationDiagnostics, SongQueueItem,
-    SongQueueStatus,
+    resolve_use_chunked_windows, ExportPreferences, GenerationDiagnostics,
+    GenerationTranscriptBlockKind, SongQueueItem, SongQueueStatus,
 };
 use lyrics_core::synced_lyrics::{snap_timestamps_to_onsets, SyncedLyrics};
 use std::collections::{HashMap, VecDeque};
@@ -31,13 +31,20 @@ pub enum BatchEvent {
         status: SongQueueStatus,
         message: String,
     },
-    TranscriptionStreamChunk {
+    GenerationTranscriptChunk {
+        song_id: Uuid,
+        clip_index: Option<usize>,
+        kind: GenerationTranscriptBlockKind,
+        reasoning_summary: bool,
+        chunk: String,
+    },
+    PartialLyricsDelta {
         song_id: Uuid,
         chunk: String,
     },
-    TranscriptionReasoningChunk {
+    PartialLyricsSnapshot {
         song_id: Uuid,
-        chunk: String,
+        text: String,
     },
     GenerationDiagnosticsUpdated {
         song_id: Uuid,
@@ -626,10 +633,14 @@ fn generation_diagnostics_for_prepared_audio(
 struct StreamEventForwarder {
     song_id: Uuid,
     sender: async_channel::Sender<BatchEvent>,
-    buffered_reasoning: String,
-    buffered_content: String,
+    buffered_transcript_clip_index: Option<usize>,
+    buffered_transcript_kind: Option<GenerationTranscriptBlockKind>,
+    buffered_transcript_reasoning_summary: bool,
+    buffered_transcript_text: String,
+    buffered_partial_lyrics: String,
     diagnostics: GenerationDiagnostics,
-    last_flush: Instant,
+    last_transcript_flush: Instant,
+    last_partial_lyrics_flush: Instant,
     thinking_status_sent: bool,
     streaming_status_sent: bool,
     active_chunk_progress: Option<(usize, usize)>,
@@ -644,10 +655,14 @@ impl StreamEventForwarder {
         Self {
             song_id,
             sender,
-            buffered_reasoning: String::new(),
-            buffered_content: String::new(),
+            buffered_transcript_clip_index: None,
+            buffered_transcript_kind: None,
+            buffered_transcript_reasoning_summary: false,
+            buffered_transcript_text: String::new(),
+            buffered_partial_lyrics: String::new(),
             diagnostics,
-            last_flush: Instant::now(),
+            last_transcript_flush: Instant::now(),
+            last_partial_lyrics_flush: Instant::now(),
             thinking_status_sent: false,
             streaming_status_sent: false,
             active_chunk_progress: None,
@@ -656,8 +671,14 @@ impl StreamEventForwarder {
 
     fn push_event(&mut self, event: StreamEvent<'_>) {
         match event {
-            StreamEvent::Reasoning(chunk) => self.push_reasoning_chunk(chunk),
-            StreamEvent::Content(chunk) => self.push_content_chunk(chunk),
+            StreamEvent::TranscriptChunk {
+                clip_index,
+                kind,
+                reasoning_summary,
+                text,
+            } => self.push_transcript_chunk(clip_index, kind, reasoning_summary, text),
+            StreamEvent::PartialLyricsDelta(chunk) => self.push_partial_lyrics_delta(chunk),
+            StreamEvent::PartialLyricsSnapshot(text) => self.record_partial_lyrics_snapshot(text),
             StreamEvent::FinishReason(reason) => self.record_finish_reason(reason),
             StreamEvent::ChunkProgress {
                 completed_chunks,
@@ -666,53 +687,88 @@ impl StreamEventForwarder {
         }
     }
 
-    fn push_reasoning_chunk(&mut self, chunk: &str) {
+    fn push_transcript_chunk(
+        &mut self,
+        clip_index: Option<usize>,
+        kind: GenerationTranscriptBlockKind,
+        reasoning_summary: bool,
+        chunk: &str,
+    ) {
         if chunk.is_empty() {
             return;
         }
-        if !self.thinking_status_sent && !self.streaming_status_sent {
-            self.thinking_status_sent = true;
-            send_event(
-                &self.sender,
-                BatchEvent::JobStatus {
-                    song_id: self.song_id,
-                    status: SongQueueStatus::Thinking,
-                    message: self.status_message("Thinking"),
-                },
-            );
+        let identity_changed = self.buffered_transcript_kind.is_some()
+            && (self.buffered_transcript_clip_index != clip_index
+                || self.buffered_transcript_kind != Some(kind)
+                || self.buffered_transcript_reasoning_summary != reasoning_summary);
+        if identity_changed {
+            self.flush_transcript();
         }
-        self.buffered_reasoning.push_str(chunk);
-        if self.buffered_reasoning.len() >= 256
-            || self.buffered_reasoning.contains('\n')
-            || self.last_flush.elapsed() >= Duration::from_millis(40)
+        if self.buffered_transcript_kind.is_none() {
+            self.buffered_transcript_clip_index = clip_index;
+            self.buffered_transcript_kind = Some(kind);
+            self.buffered_transcript_reasoning_summary = reasoning_summary;
+        }
+        match kind {
+            GenerationTranscriptBlockKind::ProviderReasoning => {
+                if !self.thinking_status_sent && !self.streaming_status_sent {
+                    self.thinking_status_sent = true;
+                    send_event(
+                        &self.sender,
+                        BatchEvent::JobStatus {
+                            song_id: self.song_id,
+                            status: SongQueueStatus::Thinking,
+                            message: self.status_message("Thinking"),
+                        },
+                    );
+                }
+            }
+            GenerationTranscriptBlockKind::ProviderAnswer
+            | GenerationTranscriptBlockKind::FormattedTranscriptionFallback => {
+                if !self.streaming_status_sent {
+                    self.streaming_status_sent = true;
+                    send_event(
+                        &self.sender,
+                        BatchEvent::JobStatus {
+                            song_id: self.song_id,
+                            status: SongQueueStatus::StreamingLyrics,
+                            message: self.status_message("Streaming lyrics"),
+                        },
+                    );
+                }
+            }
+        }
+        self.buffered_transcript_text.push_str(chunk);
+        if self.buffered_transcript_text.len() >= 256
+            || self.buffered_transcript_text.contains('\n')
+            || self.last_transcript_flush.elapsed() >= Duration::from_millis(40)
         {
-            self.flush_reasoning();
+            self.flush_transcript();
         }
     }
 
-    fn push_content_chunk(&mut self, chunk: &str) {
+    fn push_partial_lyrics_delta(&mut self, chunk: &str) {
         if chunk.is_empty() {
             return;
         }
-        if !self.streaming_status_sent {
-            self.flush_reasoning();
-            self.streaming_status_sent = true;
-            send_event(
-                &self.sender,
-                BatchEvent::JobStatus {
-                    song_id: self.song_id,
-                    status: SongQueueStatus::StreamingLyrics,
-                    message: self.status_message("Streaming lyrics"),
-                },
-            );
-        }
-        self.buffered_content.push_str(chunk);
-        if self.buffered_content.len() >= 256
-            || self.buffered_content.contains('\n')
-            || self.last_flush.elapsed() >= Duration::from_millis(40)
+        self.buffered_partial_lyrics.push_str(chunk);
+        if self.buffered_partial_lyrics.len() >= 256
+            || self.buffered_partial_lyrics.contains('\n')
+            || self.last_partial_lyrics_flush.elapsed() >= Duration::from_millis(40)
         {
-            self.flush_content();
+            self.flush_partial_lyrics();
         }
+    }
+
+    fn record_partial_lyrics_snapshot(&mut self, text: &str) {
+        self.flush_partial_lyrics();
+        send_event(
+            &self.sender,
+            BatchEvent::PartialLyricsSnapshot {
+                song_id: self.song_id,
+                text: text.to_string(),
+            },
+        );
     }
 
     fn record_chunk_progress(&mut self, completed_chunks: usize, total_chunks: usize) {
@@ -766,34 +822,45 @@ impl StreamEventForwarder {
     }
 
     fn flush(&mut self) {
-        self.flush_reasoning();
-        self.flush_content();
+        self.flush_transcript();
+        self.flush_partial_lyrics();
     }
 
-    fn flush_reasoning(&mut self) {
-        if self.buffered_reasoning.is_empty() {
+    fn flush_transcript(&mut self) {
+        if self.buffered_transcript_text.is_empty() {
             return;
         }
-        let chunk = std::mem::take(&mut self.buffered_reasoning);
-        self.last_flush = Instant::now();
+        let Some(kind) = self.buffered_transcript_kind.take() else {
+            self.buffered_transcript_text.clear();
+            return;
+        };
+        let chunk = std::mem::take(&mut self.buffered_transcript_text);
+        let clip_index = self.buffered_transcript_clip_index;
+        let reasoning_summary = self.buffered_transcript_reasoning_summary;
+        self.buffered_transcript_clip_index = None;
+        self.buffered_transcript_reasoning_summary = false;
+        self.last_transcript_flush = Instant::now();
         send_event(
             &self.sender,
-            BatchEvent::TranscriptionReasoningChunk {
+            BatchEvent::GenerationTranscriptChunk {
                 song_id: self.song_id,
+                clip_index,
+                kind,
+                reasoning_summary,
                 chunk,
             },
         );
     }
 
-    fn flush_content(&mut self) {
-        if self.buffered_content.is_empty() {
+    fn flush_partial_lyrics(&mut self) {
+        if self.buffered_partial_lyrics.is_empty() {
             return;
         }
-        let chunk = std::mem::take(&mut self.buffered_content);
-        self.last_flush = Instant::now();
+        let chunk = std::mem::take(&mut self.buffered_partial_lyrics);
+        self.last_partial_lyrics_flush = Instant::now();
         send_event(
             &self.sender,
-            BatchEvent::TranscriptionStreamChunk {
+            BatchEvent::PartialLyricsDelta {
                 song_id: self.song_id,
                 chunk,
             },

@@ -78,12 +78,13 @@ pub fn button_with_id(
             CursorStyle::Arrow
         })
         .when(enabled, |element| {
-            element
-                .hover(move |style| style.bg(hover_background))
-                .on_click(move |event, window, cx| {
-                    cx.stop_propagation();
-                    handler(event, window, cx);
-                })
+            element.hover(move |style| style.bg(hover_background))
+        })
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            if enabled {
+                handler(event, window, cx);
+            }
         })
         .child(label)
 }
@@ -95,8 +96,24 @@ pub fn chip_with_handler(
     handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let label: SharedString = label.into();
+    chip_with_id(
+        theme,
+        SharedString::from(format!("chip-{}", label)),
+        label,
+        selected,
+        handler,
+    )
+}
+
+pub fn chip_with_id(
+    theme: Theme,
+    id: SharedString,
+    label: SharedString,
+    selected: bool,
+    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     div()
-        .id(SharedString::from(format!("chip-{}", label)))
+        .id(id)
         .h(px(theme.scaled_control_height(28.0)))
         .px_3()
         .flex()

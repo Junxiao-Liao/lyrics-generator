@@ -261,6 +261,8 @@ impl SongGenerationHints {
                 .reference_lyrics
                 .as_deref()
                 .is_some_and(|text| !text.trim().is_empty())
+            || self.timestamp_alignment_mode != TimestampAlignmentMode::Auto
+            || self.snap_timestamps_to_onsets
     }
 }
 
@@ -290,6 +292,21 @@ pub struct GenerationDiagnostics {
     pub total_chunks: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GenerationTranscriptBlockKind {
+    ProviderReasoning,
+    ProviderAnswer,
+    FormattedTranscriptionFallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationTranscriptBlock {
+    pub clip_index: Option<usize>,
+    pub kind: GenerationTranscriptBlockKind,
+    pub reasoning_summary: bool,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SongQueueItem {
     pub id: Uuid,
@@ -298,8 +315,8 @@ pub struct SongQueueItem {
     pub metadata: SongMetadata,
     pub existing_embedded_lyrics: Option<String>,
     pub status: SongQueueStatus,
-    pub streamed_output: String,
-    pub streamed_reasoning: String,
+    pub partial_streamed_lyrics: String,
+    pub refinement_streamed_output: String,
     pub generation_hints: SongGenerationHints,
     pub generation_diagnostics: Option<GenerationDiagnostics>,
     pub generated_lyrics: Option<SyncedLyrics>,
@@ -323,8 +340,8 @@ impl SongQueueItem {
             metadata,
             existing_embedded_lyrics: None,
             status: SongQueueStatus::Queued,
-            streamed_output: String::new(),
-            streamed_reasoning: String::new(),
+            partial_streamed_lyrics: String::new(),
+            refinement_streamed_output: String::new(),
             generation_hints: SongGenerationHints::default(),
             generation_diagnostics: None,
             generated_lyrics: None,

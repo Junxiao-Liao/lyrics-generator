@@ -8,7 +8,7 @@ use crate::sse_stream::read_response_body_cancellable;
 use anyhow::{bail, Context, Result};
 use lyrics_audio::audio_preparation::PreparedAudio;
 use lyrics_core::api_provider::ApiProviderProfile;
-use lyrics_core::song_queue::SongGenerationHints;
+use lyrics_core::song_queue::{GenerationTranscriptBlockKind, SongGenerationHints};
 use lyrics_core::synced_lyrics::{
     extract_lrc_payload, format_lrc, parse_lrc, SyncedLyricLine, SyncedLyrics,
 };
@@ -95,7 +95,13 @@ pub fn transcribe_with_transcription_api<'stream>(
     let lyrics = parse_transcription_response(&response_body)?;
     if let Some(callback) = on_event {
         let formatted = format_lrc(&lyrics, None);
-        callback(StreamEvent::Content(&formatted));
+        callback(StreamEvent::TranscriptChunk {
+            clip_index: None,
+            kind: GenerationTranscriptBlockKind::FormattedTranscriptionFallback,
+            reasoning_summary: false,
+            text: &formatted,
+        });
+        callback(StreamEvent::PartialLyricsDelta(&formatted));
     }
     Ok(lyrics)
 }

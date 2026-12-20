@@ -230,7 +230,7 @@ impl TextInput {
             content,
             placeholder,
             TextInputMode::Multiline {
-                min_lines: 4,
+                min_lines: 6,
                 max_height_px: 180.0,
             },
         )
@@ -307,6 +307,10 @@ impl TextInput {
 
     pub fn content(&self) -> String {
         self.content.to_string()
+    }
+
+    pub fn content_text(&self) -> &str {
+        &self.content
     }
 
     pub fn set_content(&mut self, content: &str) {

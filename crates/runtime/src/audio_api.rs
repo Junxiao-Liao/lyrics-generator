@@ -6,14 +6,22 @@ use lyrics_audio::audio_preparation::PreparedAudio;
 use lyrics_core::api_provider::{ApiProviderProfile, AudioApiProtocol};
 use lyrics_core::refinement::LyricRefinementTurn;
 use lyrics_core::song_metadata::SongMetadata;
-use lyrics_core::song_queue::{AudioActivityProfile, SongGenerationHints};
+use lyrics_core::song_queue::{
+    AudioActivityProfile, GenerationTranscriptBlockKind, SongGenerationHints,
+};
 use lyrics_core::synced_lyrics::SyncedLyrics;
 use std::sync::atomic::AtomicBool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEvent<'a> {
-    Reasoning(&'a str),
-    Content(&'a str),
+    TranscriptChunk {
+        clip_index: Option<usize>,
+        kind: GenerationTranscriptBlockKind,
+        reasoning_summary: bool,
+        text: &'a str,
+    },
+    PartialLyricsDelta(&'a str),
+    PartialLyricsSnapshot(&'a str),
     FinishReason(&'a str),
     ChunkProgress {
         completed_chunks: usize,

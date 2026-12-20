@@ -99,24 +99,99 @@ pub fn open_in_file_manager(path: &Path) -> Result<()> {
     let canonical_path = path
         .canonicalize()
         .with_context(|| format!("failed to canonicalize {}", path.display()))?;
-    let mut command = if cfg!(target_os = "macos") {
-        let mut command = Command::new("open");
+    if !canonical_path.is_dir() {
+        anyhow::bail!("path is not a directory: {}", canonical_path.display());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        open_directory_with_windows_shell(&canonical_path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let launcher = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let mut command = Command::new(launcher);
         command.arg(&canonical_path);
-        command
-    } else if cfg!(target_os = "windows") {
-        let mut command = Command::new("explorer");
-        command.arg(&canonical_path);
-        command
-    } else {
-        let mut command = Command::new("xdg-open");
-        command.arg(&canonical_path);
-        command
+        configure_background_command(&mut command);
+        let child = command.spawn().with_context(|| {
+            format!(
+                "failed to start {launcher} for {}",
+                canonical_path.display()
+            )
+        })?;
+        observe_desktop_launcher(child, &canonical_path)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn observe_desktop_launcher(mut child: std::process::Child, path: &Path) -> Result<()> {
+    for _ in 0..200 {
+        if let Some(status) = child.try_wait().with_context(|| {
+            format!(
+                "failed to observe the file manager launcher for {}",
+                path.display()
+            )
+        })? {
+            if status.success() {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "file manager launcher for {} exited with {status}",
+                path.display()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn open_directory_with_windows_shell(path: &Path) -> Result<()> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let shell_path = windows_shell_compatible_path(path);
+    let operation = "open\0".encode_utf16().collect::<Vec<_>>();
+    let target = shell_path
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
     };
-    configure_background_command(&mut command);
-    command
-        .spawn()
-        .map(|_| ())
-        .with_context(|| format!("failed to open {}", canonical_path.display()))
+    if result as isize <= 32 {
+        anyhow::bail!(
+            "Windows shell could not open {} (ShellExecute result {})",
+            path.display(),
+            result as isize
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_shell_compatible_path(path: &Path) -> String {
+    let path = path.display().to_string().replace('/', "\\");
+    if let Some(unc) = path.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{unc}")
+    } else if let Some(local) = path.strip_prefix("\\\\?\\") {
+        local.to_string()
+    } else {
+        path
+    }
 }
 
 pub fn directory_size(path: &Path) -> u64 {

@@ -1,12 +1,12 @@
 use crate::app_view::{BackgroundEvent, LyricsGeneratorApp, ToastKind};
 use crate::theme::Theme;
 use crate::ui_controls::{
-    body_text, button_with_handler, caption_text, chip_with_handler, section_title, view_title,
-    ButtonTone,
+    body_text, button_with_handler, button_with_id, caption_text, chip_with_handler, chip_with_id,
+    section_title, view_title, ButtonTone,
 };
 use gpui::{
     canvas, div, fill, prelude::*, px, AnyElement, Bounds, Context, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    MouseMoveEvent, MouseUpEvent,
 };
 use lyrics_runtime::updater::check_for_updates;
 use lyrics_storage::app_paths::open_url;
@@ -106,14 +106,51 @@ impl LyricsGeneratorApp {
 
     fn font_scale_control(&mut self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let percent = self.settings.ui.font_scale_percent;
-        let fraction = (percent - MIN_FONT_SCALE_PERCENT) as f32
+        let stored_fraction = (percent - MIN_FONT_SCALE_PERCENT) as f32
             / (MAX_FONT_SCALE_PERCENT - MIN_FONT_SCALE_PERCENT) as f32;
+        let gesture = self.font_scale_drag_gesture;
+        let display_fraction = gesture
+            .map(|gesture| gesture.preview_fraction)
+            .unwrap_or(stored_fraction);
+        let display_percent = gesture
+            .map(|gesture| {
+                LyricsGeneratorApp::font_scale_percent_from_fraction(gesture.preview_fraction)
+            })
+            .unwrap_or(percent);
         let entity = cx.entity();
         let slider = canvas(
-            move |_, _, _| (),
+            {
+                let entity = entity.clone();
+                move |bounds, window, cx| {
+                    let thumb_size = px(theme.scaled_control_height(14.0));
+                    let geometry_changed =
+                        entity
+                            .read(cx)
+                            .font_scale_drag_gesture
+                            .is_some_and(|gesture| {
+                                (gesture.rail_left_x - f32::from(bounds.left())).abs() > 0.5
+                                    || (gesture.rail_width - f32::from(bounds.size.width)).abs()
+                                        > 0.5
+                                    || (gesture.thumb_radius - f32::from(thumb_size) / 2.0).abs()
+                                        > 0.5
+                                    || (gesture.viewport_width
+                                        - f32::from(window.viewport_size().width))
+                                    .abs()
+                                        > 0.5
+                                    || (gesture.viewport_height
+                                        - f32::from(window.viewport_size().height))
+                                    .abs()
+                                        > 0.5
+                            });
+                    if geometry_changed || !window.is_window_active() {
+                        entity.update(cx, |app, cx| app.cancel_font_scale_drag(cx));
+                    }
+                }
+            },
             move |bounds, _, window, _cx| {
                 let rail_height = px(6.0);
                 let thumb_size = px(theme.scaled_control_height(14.0));
+                let thumb_radius = f32::from(thumb_size) / 2.0;
                 let rail_y = bounds.top()
                     + px(((f32::from(bounds.size.height) - f32::from(rail_height)) / 2.0).max(0.0));
                 let rail_bounds = Bounds::new(
@@ -123,12 +160,16 @@ impl LyricsGeneratorApp {
                 window
                     .paint_quad(fill(rail_bounds, theme.elevated).corner_radii(rail_height / 2.0));
                 let width = f32::from(rail_bounds.size.width);
-                if width > 0.0 && fraction > 0.0 {
+                let start_x = f32::from(rail_bounds.left()) + thumb_radius;
+                let travel = (width - thumb_radius * 2.0).max(0.0);
+                let center_x = start_x + travel * display_fraction.clamp(0.0, 1.0);
+                let filled_width = (center_x - f32::from(rail_bounds.left())).max(0.0);
+                if filled_width > 0.0 {
                     window.paint_quad(
                         fill(
                             Bounds::new(
                                 rail_bounds.origin,
-                                gpui::size(px(width * fraction), rail_height),
+                                gpui::size(px(filled_width), rail_height),
                             ),
                             theme.accent_primary,
                         )
@@ -139,7 +180,7 @@ impl LyricsGeneratorApp {
                     / (MAX_FONT_SCALE_PERCENT - MIN_FONT_SCALE_PERCENT) as f32;
                 let notch_width = px(2.0);
                 let notch_height = rail_height + px(4.0);
-                let notch_x = rail_bounds.left() + px(width * notch_fraction) - notch_width / 2.0;
+                let notch_x = px(start_x + travel * notch_fraction) - notch_width / 2.0;
                 let notch_y = rail_bounds.top() - px(2.0);
                 window.paint_quad(fill(
                     Bounds::new(
@@ -148,8 +189,7 @@ impl LyricsGeneratorApp {
                     ),
                     theme.border_default,
                 ));
-                let thumb_travel = (width - f32::from(thumb_size)).max(0.0);
-                let thumb_left = rail_bounds.left() + px(thumb_travel * fraction);
+                let thumb_left = px(center_x - thumb_radius);
                 let thumb_y = bounds.top()
                     + px(((f32::from(bounds.size.height) - f32::from(thumb_size)) / 2.0).max(0.0));
                 let thumb_bounds = Bounds::new(
@@ -159,56 +199,72 @@ impl LyricsGeneratorApp {
                 window.paint_quad(
                     fill(thumb_bounds, theme.accent_primary).corner_radii(thumb_size / 2.0),
                 );
-                let fraction_at = |position: Point<Pixels>, bounds: &Bounds<Pixels>| {
-                    let width = f32::from(bounds.size.width);
-                    if width <= 0.0 {
-                        return 0.0;
-                    }
-                    (f32::from(position.x - bounds.left()) / width).clamp(0.0, 1.0)
-                };
                 window.on_mouse_event({
                     let entity = entity.clone();
-                    move |event: &MouseDownEvent, _, _, cx| {
-                        if event.button != MouseButton::Left || !bounds.contains(&event.position) {
+                    move |event: &MouseDownEvent, phase, window, cx| {
+                        if phase != gpui::DispatchPhase::Bubble
+                            || event.button != MouseButton::Left
+                            || !bounds.contains(&event.position)
+                            || travel <= 0.0
+                        {
                             return;
                         }
-                        let percent = LyricsGeneratorApp::font_scale_percent_from_fraction(
-                            fraction_at(event.position, &bounds),
-                        );
+                        let pointer_x = f32::from(event.position.x);
+                        let current_center = start_x + travel * stored_fraction;
+                        let grabbed_thumb =
+                            (pointer_x - current_center).abs() <= thumb_radius + 2.0;
+                        let grab_offset = if grabbed_thumb {
+                            pointer_x - current_center
+                        } else {
+                            0.0
+                        };
+                        let mut gesture = crate::app_view::FontScaleDragGesture {
+                            rail_left_x: f32::from(bounds.left()),
+                            rail_width: width,
+                            thumb_radius,
+                            grab_offset,
+                            preview_fraction: stored_fraction,
+                            viewport_width: f32::from(window.viewport_size().width),
+                            viewport_height: f32::from(window.viewport_size().height),
+                        };
+                        if let Some(fraction) =
+                            LyricsGeneratorApp::font_scale_fraction_for_gesture(&gesture, pointer_x)
+                        {
+                            gesture.preview_fraction = fraction;
+                        }
                         entity.update(cx, |app, cx| {
-                            app.font_scale_dragging = true;
-                            app.font_scale_drag_start_x = f32::from(event.position.x);
-                            app.font_scale_drag_start_percent = percent;
-                            app.font_scale_drag_width = f32::from(bounds.size.width).max(1.0);
-                            app.set_font_scale_percent(percent, false, cx);
+                            app.font_scale_drag_gesture = Some(gesture);
+                            cx.notify();
                         });
+                        cx.stop_propagation();
                     }
                 });
                 window.on_mouse_event({
                     let entity = entity.clone();
-                    move |event: &MouseMoveEvent, _, _, cx| {
-                        if !event.dragging() || !entity.read(cx).font_scale_dragging {
+                    move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase != gpui::DispatchPhase::Bubble || !event.dragging() {
                             return;
                         }
-                        entity.update(cx, |app, cx| {
-                            let percent_range =
-                                (MAX_FONT_SCALE_PERCENT - MIN_FONT_SCALE_PERCENT) as f32;
-                            let offset_fraction = (f32::from(event.position.x)
-                                - app.font_scale_drag_start_x)
-                                / app.font_scale_drag_width.max(1.0);
-                            let percent = (app.font_scale_drag_start_percent as f32
-                                + offset_fraction * percent_range)
-                                .clamp(MIN_FONT_SCALE_PERCENT as f32, MAX_FONT_SCALE_PERCENT as f32)
-                                .round() as u16;
-                            app.set_font_scale_percent(percent, false, cx);
-                        });
+                        let is_dragging = entity.read(cx).font_scale_drag_gesture.is_some();
+                        if is_dragging {
+                            entity.update(cx, |app, cx| {
+                                app.update_font_scale_drag_preview(f32::from(event.position.x), cx)
+                            });
+                        }
                     }
                 });
                 window.on_mouse_event({
                     let entity = entity.clone();
-                    move |_: &MouseUpEvent, _, _, cx| {
-                        if entity.read(cx).font_scale_dragging {
-                            entity.update(cx, |app, cx| app.finish_font_scale_drag(cx));
+                    move |event: &MouseUpEvent, phase, _, cx| {
+                        if phase != gpui::DispatchPhase::Bubble || event.button != MouseButton::Left
+                        {
+                            return;
+                        }
+                        let is_dragging = entity.read(cx).font_scale_drag_gesture.is_some();
+                        if is_dragging {
+                            entity.update(cx, |app, cx| {
+                                app.finish_font_scale_drag(f32::from(event.position.x), cx)
+                            });
                         }
                     }
                 });
@@ -228,7 +284,14 @@ impl LyricsGeneratorApp {
             .child(caption_text(theme, format!("{MIN_FONT_SCALE_PERCENT}%")))
             .child(slider)
             .child(caption_text(theme, format!("{MAX_FONT_SCALE_PERCENT}%")))
-            .child(body_text(theme, format!("{percent}%")))
+            .child(
+                div()
+                    .w(px(theme.scaled_control_height(44.0)))
+                    .flex_shrink(0.0)
+                    .flex()
+                    .justify_end()
+                    .child(body_text(theme, format!("{display_percent}%"))),
+            )
             .child(button_with_handler(
                 theme,
                 self.text("reset"),
@@ -282,12 +345,25 @@ impl LyricsGeneratorApp {
 
     fn storage_settings(&mut self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let rows = [
-            (self.text("config-directory"), self.paths.config_dir.clone()),
-            (self.text("cache-directory"), self.paths.cache_dir.clone()),
-            (self.text("logs-directory"), self.paths.logs_dir.clone()),
+            (
+                "storage-open-config",
+                self.text("config-directory"),
+                self.paths.config_dir.clone(),
+            ),
+            (
+                "storage-open-cache",
+                self.text("cache-directory"),
+                self.paths.cache_dir.clone(),
+            ),
+            (
+                "storage-open-logs",
+                self.text("logs-directory"),
+                self.paths.logs_dir.clone(),
+            ),
         ]
         .into_iter()
-        .map(|(label, path)| {
+        .map(|(row_id, label, path)| {
+            let open_path = path.clone();
             div()
                 .flex()
                 .items_center()
@@ -306,12 +382,28 @@ impl LyricsGeneratorApp {
                         .truncate()
                         .child(caption_text(theme, path.display().to_string())),
                 )
-                .child(button_with_handler(
+                .child(button_with_id(
                     theme,
-                    self.text("open-path"),
+                    row_id.into(),
+                    self.text("open-path").into(),
                     ButtonTone::Ghost,
                     true,
-                    cx.listener(move |this, _, _, cx| this.open_storage_path(path.clone(), cx)),
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_storage_path(open_path.clone(), cx)
+                    }),
+                ))
+                .child(button_with_id(
+                    theme,
+                    format!("{row_id}-copy").into(),
+                    self.text("copy-path").into(),
+                    ButtonTone::Ghost,
+                    true,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                            path.display().to_string(),
+                        ));
+                        this.toast(ToastKind::Success, this.text("path-copied"), cx);
+                    }),
                 ))
                 .into_any_element()
         })
@@ -349,42 +441,54 @@ impl LyricsGeneratorApp {
             .child(setting_row(
                 theme,
                 self.text("check-on-startup"),
-                chip_with_handler(
-                    theme,
-                    if self.settings.updates.check_updates_on_startup {
-                        self.text("yes")
-                    } else {
-                        self.text("no")
-                    },
-                    self.settings.updates.check_updates_on_startup,
-                    cx.listener(|this, _, _, cx| {
-                        this.settings.updates.check_updates_on_startup =
-                            !this.settings.updates.check_updates_on_startup;
-                        this.persist_settings(cx);
-                        cx.notify();
-                    }),
-                )
-                .into_any_element(),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_start()
+                    .child(chip_with_id(
+                        theme,
+                        "update-check-on-startup".into(),
+                        if self.settings.updates.check_updates_on_startup {
+                            self.text("yes")
+                        } else {
+                            self.text("no")
+                        }
+                        .into(),
+                        self.settings.updates.check_updates_on_startup,
+                        cx.listener(|this, _, _, cx| {
+                            this.settings.updates.check_updates_on_startup =
+                                !this.settings.updates.check_updates_on_startup;
+                            this.persist_settings(cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .into_any_element(),
             ))
             .child(setting_row(
                 theme,
                 self.text("include-prereleases"),
-                chip_with_handler(
-                    theme,
-                    if self.settings.updates.include_prereleases {
-                        self.text("yes")
-                    } else {
-                        self.text("no")
-                    },
-                    self.settings.updates.include_prereleases,
-                    cx.listener(|this, _, _, cx| {
-                        this.settings.updates.include_prereleases =
-                            !this.settings.updates.include_prereleases;
-                        this.persist_settings(cx);
-                        cx.notify();
-                    }),
-                )
-                .into_any_element(),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_start()
+                    .child(chip_with_id(
+                        theme,
+                        "update-include-prereleases".into(),
+                        if self.settings.updates.include_prereleases {
+                            self.text("yes")
+                        } else {
+                            self.text("no")
+                        }
+                        .into(),
+                        self.settings.updates.include_prereleases,
+                        cx.listener(|this, _, _, cx| {
+                            this.settings.updates.include_prereleases =
+                                !this.settings.updates.include_prereleases;
+                            this.persist_settings(cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .into_any_element(),
             ))
             .when_some(self.available_update.clone(), |element, update| {
                 element.child(

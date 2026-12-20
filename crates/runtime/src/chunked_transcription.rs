@@ -37,6 +37,7 @@ pub fn transcribe_audio_in_chunks<'stream>(
     let mut on_event = on_event;
     let mut segments = Vec::new();
     let mut prior_context_lines = Vec::new();
+    let mut latest_partial_snapshot = String::new();
     for window in input.windows {
         emit_chunk_progress(&mut on_event, window.index, window.total_chunks);
         let prepared_chunk = slice_audio_chunk_to_prepared_audio(input.decoded_audio, window)?;
@@ -51,9 +52,23 @@ pub fn transcribe_audio_in_chunks<'stream>(
         };
         let transcription_result = {
             let mut forwarding_callback = |event: StreamEvent<'_>| {
-                if matches!(event, StreamEvent::Content(_)) {
-                    return;
-                }
+                let event = match event {
+                    StreamEvent::TranscriptChunk {
+                        kind,
+                        reasoning_summary,
+                        text,
+                        ..
+                    } => StreamEvent::TranscriptChunk {
+                        clip_index: Some(window.index),
+                        kind,
+                        reasoning_summary,
+                        text,
+                    },
+                    StreamEvent::PartialLyricsDelta(_) | StreamEvent::PartialLyricsSnapshot(_) => {
+                        return;
+                    }
+                    event => event,
+                };
                 if let Some(callback) = on_event.as_mut() {
                     callback(event);
                 }
@@ -83,13 +98,10 @@ pub fn transcribe_audio_in_chunks<'stream>(
         let shifted_chunk_lyrics =
             shift_lyrics_by_milliseconds(&chunk_lyrics, window.start_milliseconds);
         if !shifted_chunk_lyrics.lines.is_empty() {
-            let formatted_chunk = format_lrc(&shifted_chunk_lyrics, None);
-            if let Some(callback) = on_event.as_mut() {
-                callback(StreamEvent::Content(&formatted_chunk));
-            }
-            prior_context_lines = formatted_chunk
-                .lines()
-                .map(str::trim)
+            prior_context_lines = shifted_chunk_lyrics
+                .lines
+                .iter()
+                .map(|line| line.text.trim())
                 .filter(|line| !line.is_empty())
                 .map(ToOwned::to_owned)
                 .collect::<Vec<_>>()
@@ -105,6 +117,19 @@ pub fn transcribe_audio_in_chunks<'stream>(
             window: window.clone(),
             lyrics: chunk_lyrics,
         });
+        if let Some(snapshot) =
+            stitch_chunked_lyrics(&segments, input.decoded_audio.duration_milliseconds())
+                .ok()
+                .filter(|lyrics| !lyrics.lines.is_empty())
+                .map(|lyrics| format_lrc(&lyrics, None))
+        {
+            if snapshot != latest_partial_snapshot {
+                latest_partial_snapshot = snapshot.clone();
+                if let Some(callback) = on_event.as_mut() {
+                    callback(StreamEvent::PartialLyricsSnapshot(&snapshot));
+                }
+            }
+        }
         emit_chunk_progress(&mut on_event, window.index + 1, window.total_chunks);
     }
     stitch_chunked_lyrics(&segments, input.decoded_audio.duration_milliseconds())

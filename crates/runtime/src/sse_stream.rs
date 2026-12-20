@@ -1,6 +1,7 @@
 use crate::audio_api::{StreamEvent, StreamEventHandler};
 use crate::http::ensure_operation_not_cancelled;
 use anyhow::{bail, Context, Result};
+use lyrics_core::song_queue::GenerationTranscriptBlockKind;
 use serde_json::Value;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -9,18 +10,43 @@ pub const MAX_STREAMED_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_STREAM_LINE_BYTES: usize = 128 * 1024;
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamTextPart {
+    Reasoning { text: String, summary: bool },
+    Answer(String),
+}
+
+impl StreamTextPart {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Reasoning { text, .. } => text,
+            Self::Answer(text) => text,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamDelta {
-    pub reasoning: Option<String>,
-    pub content: Option<String>,
+    pub parts: Vec<StreamTextPart>,
     pub finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamCompletion {
+    pub parts: Vec<StreamTextPart>,
     pub reasoning: String,
     pub content: String,
     pub finish_reason: Option<String>,
+}
+
+impl StreamCompletion {
+    pub fn push_part(&mut self, part: StreamTextPart) {
+        match &part {
+            StreamTextPart::Reasoning { text, .. } => self.reasoning.push_str(text),
+            StreamTextPart::Answer(text) => self.content.push_str(text),
+        }
+        self.parts.push(part);
+    }
 }
 
 pub async fn consume_streaming_json_response<'callback>(
@@ -129,14 +155,42 @@ fn emit_completion_events<'callback>(
     completion: &StreamCompletion,
     on_event: &mut Option<&'callback mut StreamEventHandler<'callback>>,
 ) {
-    if !completion.reasoning.is_empty() {
-        emit_event(on_event, StreamEvent::Reasoning(&completion.reasoning));
-    }
-    if !completion.content.is_empty() {
-        emit_event(on_event, StreamEvent::Content(&completion.content));
+    for part in &completion.parts {
+        emit_text_part_events(part, on_event);
     }
     if let Some(finish_reason) = completion.finish_reason.as_deref() {
         emit_event(on_event, StreamEvent::FinishReason(finish_reason));
+    }
+}
+
+fn emit_text_part_events<'callback>(
+    part: &StreamTextPart,
+    on_event: &mut Option<&'callback mut StreamEventHandler<'callback>>,
+) {
+    match part {
+        StreamTextPart::Reasoning { text, summary } => {
+            emit_event(
+                on_event,
+                StreamEvent::TranscriptChunk {
+                    clip_index: None,
+                    kind: GenerationTranscriptBlockKind::ProviderReasoning,
+                    reasoning_summary: *summary,
+                    text,
+                },
+            );
+        }
+        StreamTextPart::Answer(text) => {
+            emit_event(
+                on_event,
+                StreamEvent::TranscriptChunk {
+                    clip_index: None,
+                    kind: GenerationTranscriptBlockKind::ProviderAnswer,
+                    reasoning_summary: false,
+                    text,
+                },
+            );
+            emit_event(on_event, StreamEvent::PartialLyricsDelta(text));
+        }
     }
 }
 
@@ -188,11 +242,10 @@ fn append_stream_payload<'callback>(
     reject_streaming_payload_error(&value)?;
     let delta = extract_delta(&value)?;
     let added_bytes = delta
-        .reasoning
-        .as_deref()
-        .map(str::len)
-        .unwrap_or_default()
-        .saturating_add(delta.content.as_deref().map(str::len).unwrap_or_default());
+        .parts
+        .iter()
+        .map(|part| part.text().len())
+        .fold(0usize, usize::saturating_add);
     if completion
         .reasoning
         .len()
@@ -202,21 +255,12 @@ fn append_stream_payload<'callback>(
     {
         bail!("model output exceeded safety limit; possible repetition loop");
     }
-    if let Some(reasoning) = delta
-        .reasoning
-        .as_deref()
-        .filter(|reasoning| !reasoning.is_empty())
-    {
-        completion.reasoning.push_str(reasoning);
-        emit_event(on_event, StreamEvent::Reasoning(reasoning));
-    }
-    if let Some(content) = delta
-        .content
-        .as_deref()
-        .filter(|content| !content.is_empty())
-    {
-        completion.content.push_str(content);
-        emit_event(on_event, StreamEvent::Content(content));
+    for part in &delta.parts {
+        if part.text().is_empty() {
+            continue;
+        }
+        completion.push_part(part.clone());
+        emit_text_part_events(part, on_event);
     }
     if let Some(finish_reason) = delta
         .finish_reason
